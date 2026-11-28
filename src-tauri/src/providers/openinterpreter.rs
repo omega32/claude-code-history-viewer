@@ -192,6 +192,9 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     // The Codex parser tags messages "codex"; re-tag for this provider.
     for msg in &mut messages {
         msg.provider = Some(PROVIDER.to_string());
+        if let Some(data) = msg.data.as_mut().and_then(serde_json::Value::as_object_mut) {
+            data.remove(codex::FINAL_AGENT_MESSAGE_SHA256);
+        }
     }
     Ok(messages)
 }
@@ -296,6 +299,11 @@ mod tests {
                     "content": [{ "type": "input_text", "text": prompt }]
                 }
             }),
+            json!({
+                "timestamp": "2026-02-21T10:00:01Z",
+                "type": "event_msg",
+                "payload": {"type":"task_complete", "turn_id":"oi-turn", "last_agent_message":"Done"}
+            }),
         ];
         let body = lines
             .iter()
@@ -345,6 +353,13 @@ mod tests {
         assert!(msgs
             .iter()
             .all(|m| m.provider.as_deref() == Some("openinterpreter")));
+        let completion = msgs
+            .iter()
+            .filter_map(|m| m.data.as_ref())
+            .find(|data| data["taskId"] == "oi-turn")
+            .unwrap();
+        assert_eq!(completion["status"], "completed");
+        assert!(completion.get("finalAgentMessageSha256").is_none());
     }
 
     #[test]

@@ -228,6 +228,7 @@ pub fn run_capabilities(args: &[String]) -> i32 {
         ],
         features: vec![
             "image-artifacts-v1",
+            "codex-final-response-v1",
             "codex-session-subagents-v1",
             "codex-subagent-activity-v1",
             "stable-record-ref-v1",
@@ -2488,6 +2489,7 @@ mod tests {
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         let expected_features = vec![
             "image-artifacts-v1",
+            "codex-final-response-v1",
             "codex-session-subagents-v1",
             "codex-subagent-activity-v1",
             "stable-record-ref-v1",
@@ -2544,7 +2546,7 @@ mod tests {
         let revision = value["prompt_semantics_revision"]
             .as_str()
             .expect("explicit string epoch");
-        assert_eq!(revision, "1");
+        assert_eq!(revision, "2");
         assert!((1..=9).contains(&revision.len()));
         assert!(revision.as_bytes()[0].is_ascii_digit() && revision.as_bytes()[0] != b'0');
         assert!(revision.bytes().all(|byte| byte.is_ascii_digit()));

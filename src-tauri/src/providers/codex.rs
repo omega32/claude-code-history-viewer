@@ -67,7 +67,8 @@ const AUTHORED_USER_SUBTYPE: &str = "authored_user";
 const INJECTED_CONTEXT_SUBTYPE: &str = "injected_context";
 const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
-const SNAPSHOT_CURSOR_VERSION: u32 = 24;
+pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
+const SNAPSHOT_CURSOR_VERSION: u32 = 25;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -77,10 +78,26 @@ const SUPPLEMENTAL_HISTORY_MAX_GROUPS: usize = 64;
 /// Snapshot date of the published Codex `ChatGPT` credit rate card used below.
 const CODEX_CREDIT_RATE_CARD_VERSION: &str = "2026-07-31";
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CodexFinalResponseOwnership {
+    #[serde(default)]
+    allow_final_response: bool,
+    #[serde(default)]
+    carrier_allows_final_response: bool,
+}
+
+impl CodexFinalResponseOwnership {
+    fn is_eligible(&self) -> bool {
+        self.allow_final_response && self.carrier_allows_final_response
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CodexParserState {
     session_id: String,
     meta_seen: bool,
+    #[serde(flatten)]
+    final_response: CodexFinalResponseOwnership,
     #[serde(default)]
     forked_from_session_id: Option<String>,
     #[serde(default)]
@@ -103,6 +120,7 @@ impl CodexParserState {
         Self {
             session_id: session_id_from_rollout_filename(path).unwrap_or_default(),
             meta_seen: false,
+            final_response: CodexFinalResponseOwnership::default(),
             forked_from_session_id: None,
             fork_replay_seen: false,
             fork_transition_seen: false,
@@ -246,6 +264,7 @@ struct CodexHistoryBase {
 struct CodexRolloutHeader {
     session_id: String,
     forked_from_id: Option<String>,
+    allow_final_response: bool,
     subagent_provenance: Option<SubagentProvenance>,
     history_mode: Option<String>,
     history_base: Option<CodexHistoryBase>,
@@ -2105,6 +2124,7 @@ fn parse_rollout_header(bytes: &[u8]) -> Result<Option<CodexRolloutHeader>, Stri
             },
         };
         header = Some(Ok(CodexRolloutHeader {
+            allow_final_response: owns_final_response(payload),
             session_id: payload
                 .get("id")
                 .and_then(Value::as_str)
@@ -3274,6 +3294,7 @@ fn parse_logical_rollout_outcome(
     let ranges = find_line_ranges(bytes);
     let mut state = CodexParserState::initial(canonical_path);
     state.meta_seen = true;
+    state.final_response.allow_final_response = header.allow_final_response;
     state.session_id = if header.session_id.is_empty() {
         session_id_from_rollout_filename(canonical_path).unwrap_or_default()
     } else {
@@ -3976,8 +3997,12 @@ fn parse_rollout_slice_capturing(
             "session_meta" => {
                 if let Some(payload) = val.get("payload") {
                     let meta_session_id = non_empty_string(payload.get("id"));
+                    state.final_response.carrier_allows_final_response =
+                        owns_final_response(payload);
                     if !state.meta_seen {
                         state.meta_seen = true;
+                        state.final_response.allow_final_response =
+                            state.final_response.carrier_allows_final_response;
                         state.session_id = meta_session_id.unwrap_or("unknown").to_string();
                         state.forked_from_session_id =
                             non_empty_string(payload.get("forked_from_id")).map(str::to_string);
@@ -4472,6 +4497,7 @@ fn parse_rollout_slice_capturing(
                         &state.session_id,
                         &line_timestamp,
                         &mut state.msg_counter,
+                        state.final_response.is_eligible(),
                     ) {
                         merge_codex_message_provenance(
                             &mut msg,
@@ -4510,18 +4536,20 @@ fn parse_rollout_slice_capturing(
                         }
                     }
 
+                    let is_terminal = event_type == "turn_aborted"
+                        || (event_type == "task_complete" && !is_capacity_retry(payload));
                     if event_type == "task_started"
                         && non_empty_string(payload.get("turn_id")).is_some()
                     {
                         if let Some(candidate) = pending_fork_rollback.as_mut() {
                             candidate.replacement_task_started = true;
                         }
-                    } else if matches!(event_type, "task_complete" | "turn_aborted") {
+                    } else if is_terminal {
                         pending_fork_rollback = None;
                         pending_fork_branch = None;
                     }
 
-                    if matches!(event_type, "task_complete" | "turn_aborted") {
+                    if is_terminal {
                         let mut closed_active_lane = false;
                         if let Some(completed_turn_id) = payload
                             .get("turn_id")
@@ -4981,6 +5009,7 @@ fn complete_paginated_snapshot(
     let ranges = find_line_ranges(&bytes);
     let mut state = CodexParserState::initial(canonical_path);
     state.meta_seen = true;
+    state.final_response.allow_final_response = header.allow_final_response;
     state.session_id = if header.session_id.is_empty() {
         session_id_from_rollout_filename(canonical_path).unwrap_or_default()
     } else {
@@ -6981,11 +7010,46 @@ fn convert_codex_item(
     }
 }
 
+fn owns_final_response(metadata: &Value) -> bool {
+    let source = metadata.get("source");
+    metadata
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+        && !source.is_some_and(|s| {
+            s.get("subagent").is_some() || s.as_str().is_some_and(|name| name.trim() == "subagent")
+        })
+}
+
+fn final_agent_message_sha256(message: &Value) -> Option<String> {
+    // Match the consumer's ECMAScript trim after removing NULs, without allocating another copy
+    // of the response. JavaScript includes BOM and excludes NEXT LINE from its whitespace set.
+    let text = message.as_str()?.trim_matches(|c: char| {
+        c == '\0' || c == '\u{feff}' || (c != '\u{0085}' && c.is_whitespace())
+    });
+    if text.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    for part in text.split('\0') {
+        hash.update(part.as_bytes());
+    }
+    Some(format!("sha256:{:x}", hash.finalize()))
+}
+
+fn is_capacity_retry(payload: &Value) -> bool {
+    payload
+        .pointer("/error/codex_error_info")
+        .and_then(Value::as_str)
+        == Some("server_overloaded")
+}
+
 fn convert_codex_event(
     payload: &Value,
     session_id: &str,
     line_timestamp: &str,
     counter: &mut u64,
+    allow_final_response: bool,
 ) -> Option<ClaudeMessage> {
     let event_type = payload.get("type").and_then(|t| t.as_str())?;
 
@@ -7024,12 +7088,27 @@ fn convert_codex_event(
                 None,
                 None,
             );
-            msg.data = Some(serde_json::json!({
-                "type": "waiting_for_task",
-                "status": "completed",
-                "taskId": payload.get("turn_id").and_then(Value::as_str).unwrap_or_default(),
-                "message": "Task completed"
-            }));
+            let task_id = payload
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (status, label) = match payload.get("error").filter(|error| !error.is_null()) {
+                None => ("completed", "Task completed"),
+                Some(_) if is_capacity_retry(payload) => ("retrying", "Task retrying"),
+                Some(_) => ("failed", "Task failed"),
+            };
+            let mut details = serde_json::json!({
+                "type": "waiting_for_task", "status": status, "taskId": task_id, "message": label
+            });
+            if allow_final_response && status == "completed" && !task_id.trim().is_empty() {
+                if let Some(digest) = payload
+                    .get("last_agent_message")
+                    .and_then(final_agent_message_sha256)
+                {
+                    details[FINAL_AGENT_MESSAGE_SHA256] = Value::String(digest);
+                }
+            }
+            msg.data = Some(details);
             msg.tool_use_id = payload
                 .get("turn_id")
                 .and_then(Value::as_str)
@@ -10237,6 +10316,10 @@ mod tests {
                         "arguments": "{\"cmd\":\"echo hi\"}"
                     }
                 }),
+                json!({
+                    "timestamp":"2026-07-29T10:01:03.5Z", "type":"event_msg",
+                    "payload":{"type":"task_complete","turn_id":"turn-2","error":{"codex_error_info":"server_overloaded"}}
+                }),
             ],
         );
 
@@ -10286,13 +10369,20 @@ mod tests {
                     }
                 }),
                 json!({
+                    "timestamp":"2026-07-29T10:01:05.5Z", "type":"response_item",
+                    "payload":{"id":"reply-after-overload","type":"message","role":"assistant","content":[
+                        {"type":"output_text","text":"Answer saved before this receipt"}
+                    ]}
+                }),
+                json!({
                     "timestamp": "2026-07-29T10:01:06Z",
                     "type": "event_msg",
                     "payload": {
                         "type": "task_complete",
                         "turn_id": "turn-2",
                         "duration_ms": 200,
-                        "time_to_first_token_ms": 20
+                        "time_to_first_token_ms": 20,
+                        "last_agent_message": "Answer saved before this receipt"
                     }
                 }),
             ],
@@ -10323,6 +10413,49 @@ mod tests {
                 assert_eq!(cursor, completed_cursor);
             }
             _ => panic!("an identical source should return unchanged"),
+        }
+
+        let expected = format!(
+            "sha256:{:x}",
+            Sha256::digest(b"Answer saved before this receipt")
+        );
+        let confirmed = |messages: &[ClaudeMessage]| {
+            let reply = messages
+                .iter()
+                .find(|message| message.uuid == "reply-after-overload")
+                .unwrap();
+            assert_eq!(
+                reply
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("providerTurnId"))
+                    .and_then(Value::as_str),
+                Some("turn-2")
+            );
+            messages.iter().any(|message| {
+                message.data.as_ref().is_some_and(|data| {
+                    data["taskId"] == "turn-2" && data["finalAgentMessageSha256"] == expected
+                })
+            })
+        };
+        assert!(
+            confirmed(&cached),
+            "a completion appended after the cached prefix must acquire evidence"
+        );
+        let mut older = decode_snapshot_cursor(&completed_cursor).unwrap();
+        older.version -= 1;
+        let older = encode_snapshot_cursor(&older).unwrap();
+        match load_session_snapshot(&path_text, Some(&older)).expect("historical refresh") {
+            SessionSnapshotLoad::Full {
+                reason, messages, ..
+            } => {
+                assert_eq!(reason, "incompatible-cursor");
+                assert!(
+                    confirmed(&messages),
+                    "a previously cached completion must acquire evidence on refresh"
+                );
+            }
+            _ => panic!("an old cursor cannot reuse a prefix without final-response evidence"),
         }
     }
 
@@ -12871,6 +13004,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         )
         .expect("task_started should be converted");
 
@@ -12894,6 +13028,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         )
         .expect("context_compacted should be converted");
 
@@ -12912,6 +13047,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         )
         .expect("agent_reasoning should be converted");
 
@@ -12939,6 +13075,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         );
 
         assert!(msg.is_none());
@@ -12959,6 +13096,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         );
         assert!(msg.is_none());
     }
@@ -12977,6 +13115,7 @@ mod tests {
             "session-1",
             "2026-02-19T12:00:00Z",
             &mut counter,
+            true,
         );
         assert!(msg.is_none());
     }
@@ -13419,6 +13558,7 @@ mod tests {
             "session-1",
             "2026-07-16T03:06:56Z",
             &mut counter,
+            true,
         )
         .expect("rollback event should be retained");
 
@@ -13448,6 +13588,7 @@ mod tests {
             "session-1",
             "2026-08-13T18:50:14Z",
             &mut counter,
+            true,
         )
         .expect("abort event should be retained");
 
@@ -17509,6 +17650,94 @@ mod tests {
         })
     }
 
+    #[test]
+    fn task_completion_carries_only_explicit_successful_main_response_evidence() {
+        let temp = TempDir::new().expect("create fixture directory");
+        let main = json!({"id":"session-1","source":"vscode"});
+        let answer = "done\r\n🪴";
+        let expected = format!("sha256:{:x}", Sha256::digest(answer.as_bytes()));
+        let check = |metadata: &Value, fields: Value, status: &str, digest: Option<&str>| {
+            let mut completion = json!({"type":"task_complete","turn_id":"turn-1"});
+            completion
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let lines = [
+                json!({"timestamp":"2026-11-01T00:00:00Z","type":"session_meta","payload":metadata}),
+                json!({"timestamp":"2026-11-01T00:00:01Z","type":"event_msg","payload":completion}),
+            ];
+            let file = write_rollout_lines(temp.path(), "rollout-example.jsonl", &lines);
+            let records = parse_rollout_file(&file).expect("parse recorded completion");
+            let data = records
+                .last()
+                .and_then(|message| message.data.as_ref())
+                .expect("completion metadata");
+            assert_eq!(data["status"], status);
+            assert_eq!(
+                data.get("finalAgentMessageSha256").and_then(Value::as_str),
+                digest
+            );
+            assert!(data.get("last_agent_message").is_none());
+        };
+        check(
+            &main,
+            json!({"last_agent_message":" \u{feff}do\0ne\r\n🪴\u{3000} "}),
+            "completed",
+            Some(&expected),
+        );
+        check(
+            &main,
+            json!({"error":null, "last_agent_message":answer}),
+            "completed",
+            Some(&expected),
+        );
+        for fields in [
+            json!({}),
+            json!({"last_agent_message":null}),
+            json!({"last_agent_message":{"text":answer}}),
+            json!({"last_agent_message":"\u{feff}\0 "}),
+            json!({"turn_id":"  ","last_agent_message":answer}),
+            json!({"turn_id":null,"last_agent_message":answer}),
+        ] {
+            check(&main, fields, "completed", None);
+        }
+        for error in [json!({}), json!(false)] {
+            check(
+                &main,
+                json!({"error":error,"last_agent_message":answer}),
+                "failed",
+                None,
+            );
+        }
+        check(
+            &main,
+            json!({"error":{"codex_error_info":"server_overloaded"},"last_agent_message":answer}),
+            "retrying",
+            None,
+        );
+        for metadata in [
+            json!({"id":"child","source":{"subagent":{"thread_spawn":{}}}}),
+            json!({"id":"child","source":{"subagent":"review"}}),
+            json!({"id":"child","source":"subagent"}),
+            json!({"source":"vscode"}),
+        ] {
+            check(
+                &metadata,
+                json!({"last_agent_message":answer}),
+                "completed",
+                None,
+            );
+        }
+        let long = format!("\u{0085}{}{answer}", "a".repeat(64 * 1024));
+        let full_digest = format!("sha256:{:x}", Sha256::digest(long.as_bytes()));
+        check(
+            &main,
+            json!({"last_agent_message":long}),
+            "completed",
+            Some(&full_digest),
+        );
+    }
+
     fn write_rollout_lines(dir: &Path, file_name: &str, lines: &[Value]) -> std::path::PathBuf {
         let rollout_path = dir.join(file_name);
         let body = lines
@@ -18737,11 +18966,13 @@ mod tests {
                     "type": "session_meta",
                     "payload": {
                         "id": parent_id,
+                        "source":{"subagent":{"thread_spawn":{}}},
                         "cwd": "C:/Repo",
                         "history_mode": "paginated"
                     }
                 }),
                 assistant_message_line("2026-09-03T19:01:00Z", 1, "parent history"),
+                json!({"timestamp":"2026-09-03T19:01:01Z","ordinal":2,"type":"event_msg","payload":{"type":"task_complete","turn_id":"inherited","last_agent_message":"parent history"}}),
             ],
         );
         let parent_cutoff = fs::metadata(&parent_path)
@@ -18752,15 +18983,15 @@ mod tests {
             &[
                 paginated_user_item_line(
                     "2026-09-03T19:02:00Z",
-                    2,
+                    3,
                     "parent-superseded-turn",
                     "parent-superseded-user",
                     "parent superseded history",
                 ),
-                assistant_message_line("2026-09-03T19:02:01Z", 3, "parent superseded answer"),
+                assistant_message_line("2026-09-03T19:02:01Z", 4, "parent superseded answer"),
                 json!({
                     "timestamp": "2026-09-03T19:02:02Z",
-                    "ordinal": 4,
+                    "ordinal": 5,
                     "type": "event_msg",
                     "payload": {
                         "type": "task_complete",
@@ -18775,7 +19006,7 @@ mod tests {
             &[
                 json!({
                     "timestamp": "2026-09-03T20:00:00Z",
-                    "ordinal": 2,
+                    "ordinal": 3,
                     "type": "session_meta",
                     "payload": {
                         "id": child_id,
@@ -18784,12 +19015,13 @@ mod tests {
                         "history_mode": "paginated",
                         "history_base": {
                             "thread_id": parent_id,
-                            "end_ordinal_exclusive": 2,
+                            "end_ordinal_exclusive": 3,
                             "end_byte_offset": parent_cutoff
                         }
                     }
                 }),
-                assistant_message_line("2026-09-03T20:01:00Z", 3, "child history"),
+                assistant_message_line("2026-09-03T20:01:00Z", 4, "child history"),
+                json!({"timestamp":"2026-09-03T20:01:01Z","ordinal":5,"type":"event_msg","payload":{"type":"task_complete","turn_id":"own","last_agent_message":"child history"}}),
             ],
         );
         create_paginated_state_db(&codex_home, child_id, &child_path);
@@ -18802,6 +19034,20 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| message.session_id == child_id));
+        let receipt = |id: &str| {
+            messages
+                .iter()
+                .filter_map(|m| m.data.as_ref())
+                .find(|data| data["taskId"] == id)
+                .unwrap()
+        };
+        assert!(receipt("inherited")
+            .get(FINAL_AGENT_MESSAGE_SHA256)
+            .is_none());
+        assert_eq!(
+            receipt("own")[FINAL_AGENT_MESSAGE_SHA256],
+            format!("sha256:{:x}", Sha256::digest(b"child history"))
+        );
         let history = load_session_history(&child_path.to_string_lossy())
             .expect("cross-thread history should remain available without parent tails");
         assert!(history.supplemental.is_empty());
