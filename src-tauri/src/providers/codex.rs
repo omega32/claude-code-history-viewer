@@ -68,7 +68,7 @@ const INJECTED_CONTEXT_SUBTYPE: &str = "injected_context";
 const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
 pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
-const SNAPSHOT_CURSOR_VERSION: u32 = 25;
+const SNAPSHOT_CURSOR_VERSION: u32 = 26;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -4372,7 +4372,20 @@ fn parse_rollout_slice_capturing(
                         }
                     }
 
-                    if event_type == "image_generation_end" {
+                    if event_type == "item_completed" {
+                        if let Some(turn_id) = non_empty_string(payload.get("turn_id")) {
+                            if active_turn_order.iter().any(|active| active == turn_id) {
+                                if let Some(message) = convert_codex_file_change_event(
+                                    payload,
+                                    &state.session_id,
+                                    &line_timestamp,
+                                    turn_id,
+                                ) {
+                                    messages.push(message);
+                                }
+                            }
+                        }
+                    } else if event_type == "image_generation_end" {
                         let explicit_provider_turn_id = non_empty_string(payload.get("turn_id"));
                         let exact_provider_turn_id =
                             explicit_provider_turn_id.map(str::to_string).or_else(|| {
@@ -7042,6 +7055,73 @@ fn is_capacity_retry(payload: &Value) -> bool {
         .pointer("/error/codex_error_info")
         .and_then(Value::as_str)
         == Some("server_overloaded")
+}
+
+fn native_file_change_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() > 32_768 || bytes.contains(&0) {
+        return false;
+    }
+    (path.starts_with('/') && bytes.len() > 1)
+        || path.strip_prefix("\\\\").is_some_and(|rest| {
+            rest.split_once('\\')
+                .is_some_and(|(server, share)| !server.is_empty() && !share.is_empty())
+        })
+        || matches!(bytes, [drive, b':', b'/' | b'\\', _, ..] if drive.is_ascii_alphabetic())
+}
+
+fn convert_codex_file_change_event(
+    payload: &Value,
+    session_id: &str,
+    timestamp: &str,
+    turn_id: &str,
+) -> Option<ClaudeMessage> {
+    let item = payload.get("item")?;
+    if item.get("type")?.as_str()? != "FileChange" || item.get("status")?.as_str()? != "completed" {
+        return None;
+    }
+    let item_id = non_empty_string(item.get("id")).filter(|id| id.len() <= 256)?;
+    let changes = item.get("changes")?.as_object()?;
+    if changes.is_empty() || changes.len() > 4096 {
+        return None;
+    }
+    let mut projected = Vec::with_capacity(changes.len());
+    for (path, change) in changes {
+        if !native_file_change_path(path) {
+            return None;
+        }
+        let kind = change.get("type")?.as_str()?;
+        let mut entry = serde_json::json!({ "path": path, "kind": kind });
+        match kind {
+            "add" | "delete" => {}
+            "update" => match change.get("move_path") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(destination)) if native_file_change_path(destination) => {
+                    entry["movePath"] = Value::String(destination.clone());
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        projected.push(entry);
+    }
+    // Keep metadata out of the conversational counter and the stable record-ID space.
+    let mut message = build_codex_message(
+        format!("codex-file-change-{turn_id}-{item_id}"),
+        session_id,
+        timestamp.to_string(),
+        "progress",
+        None,
+        None,
+        None,
+    );
+    message.data = Some(serde_json::json!({
+        "type": "codex_file_change",
+        "providerTurnId": turn_id,
+        "itemId": item_id,
+        "changes": projected,
+    }));
+    Some(message)
 }
 
 fn convert_codex_event(
@@ -12956,6 +13036,54 @@ mod tests {
             .and_then(|blocks| blocks.get(1))
             .expect("merged tool result should exist");
         assert!(result.get("is_error").is_none());
+    }
+
+    #[test]
+    fn saved_codex_file_changes_project_only_completed_owned_patch_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = |turn_id: &str, status: &str, path: &str| {
+            json!({"type":"event_msg", "payload": {
+                "type":"item_completed", "turn_id":turn_id,
+                "item":{"type":"FileChange", "status":status, "id":"patch-1", "changes": {
+                    (path):{"type":"update", "move_path":"C:\\repo\\after.md", "unified_diff":"private diff"},
+                    "/repo/added.md":{"type":"add", "content":"private content"},
+                    "/repo/deleted.md":{"type":"delete", "content":"private content"}
+                }}
+            }})
+        };
+        let path = write_rollout_lines(
+            dir.path(),
+            "rollout-file-changes.jsonl",
+            &[
+                json!({"type":"session_meta", "payload":{"id":"test-session"}}),
+                json!({"type":"event_msg", "payload":{"type":"task_started", "turn_id":"owner"}}),
+                event("other", "completed", "C:\\repo\\before.md"),
+                event("owner", "failed", "C:\\repo\\before.md"),
+                event("owner", "completed", "relative.md"),
+                event("owner", "completed", "C:\\repo\\before.md"),
+                json!({"type":"event_msg", "payload":{"type":"task_complete", "turn_id":"owner"}}),
+                event("owner", "completed", "C:\\repo\\late.md"),
+            ],
+        );
+        let messages = parse_rollout_file(&path).unwrap();
+        let events = messages
+            .iter()
+            .filter_map(|message| message.data.as_ref())
+            .filter(|data| data["type"] == "codex_file_change")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            &json!({
+                "type":"codex_file_change", "providerTurnId":"owner", "itemId":"patch-1",
+                "changes":[
+                    {"path":"/repo/added.md", "kind":"add"},
+                    {"path":"/repo/deleted.md", "kind":"delete"},
+                    {"path":"C:\\repo\\before.md", "kind":"update", "movePath":"C:\\repo\\after.md"}
+                ]
+            })
+        );
+        assert_eq!(messages.last().unwrap().uuid, "codex-event-2");
     }
 
     #[test]
