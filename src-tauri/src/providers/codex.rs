@@ -6082,29 +6082,18 @@ fn logical_session_info(
     if info.history_mode.as_deref() != Some("paginated") {
         return Ok(info);
     }
-    let identity = rollout_file_identity(Path::new(&info.file_path))
-        .ok_or("Codex metadata carrier has no physical id")?;
-    if identity.thread_id != info.session_id {
-        return Err("Codex metadata carrier disagrees with session_meta".to_string());
-    }
-    if seen.len() >= 128 || !seen.insert(identity.rollout_id) {
-        return Err(
-            "Codex metadata lineage contains a cycle or exceeds its depth limit".to_string(),
-        );
-    }
-    let Some(bound) = info.history_base.as_ref() else {
+    let Some(ancestor) = logical_session_ancestor(
+        base_path,
+        Path::new(&info.file_path),
+        &info.session_id,
+        info.first_ordinal,
+        info.history_base.as_ref(),
+        cache,
+        seen,
+    )?
+    else {
         return Ok(info);
     };
-    if info.first_ordinal != Some(bound.end_ordinal_exclusive) {
-        return Err("Codex metadata continuation starts at an inconsistent ordinal".to_string());
-    }
-    let ancestor_path =
-        normalize_sqlite_rollout_path(&find_rollout_path_by_id(base_path, &bound.thread_id)?);
-    let ancestor = bounded_session_info(base_path, &ancestor_path, bound, cache)?;
-    if ancestor.history_mode.as_deref() != Some("paginated") {
-        return Err("Codex metadata lineage contains a non-paginated rollout".to_string());
-    }
-    let ancestor = logical_session_info(base_path, ancestor, cache, seen)?;
     info.message_count = info
         .message_count
         .checked_add(ancestor.message_count)
@@ -6117,6 +6106,40 @@ fn logical_session_info(
     }
     info.has_tool_use |= ancestor.has_tool_use;
     Ok(info)
+}
+
+fn logical_session_ancestor(
+    base_path: &Path,
+    path: &Path,
+    session_id: &str,
+    first_ordinal: Option<u64>,
+    history_base: Option<&CodexHistoryBase>,
+    cache: &mut CodexSessionMetadataCache,
+    seen: &mut HashSet<String>,
+) -> Result<Option<SessionInfo>, String> {
+    let identity =
+        rollout_file_identity(path).ok_or("Codex metadata carrier has no physical id")?;
+    if identity.thread_id != session_id {
+        return Err("Codex metadata carrier disagrees with session_meta".to_string());
+    }
+    if seen.len() >= 128 || !seen.insert(identity.rollout_id) {
+        return Err(
+            "Codex metadata lineage contains a cycle or exceeds its depth limit".to_string(),
+        );
+    }
+    let Some(bound) = history_base else {
+        return Ok(None);
+    };
+    if first_ordinal != Some(bound.end_ordinal_exclusive) {
+        return Err("Codex metadata continuation starts at an inconsistent ordinal".to_string());
+    }
+    let ancestor_path =
+        normalize_sqlite_rollout_path(&find_rollout_path_by_id(base_path, &bound.thread_id)?);
+    let ancestor = bounded_session_info(base_path, &ancestor_path, bound, cache)?;
+    if ancestor.history_mode.as_deref() != Some("paginated") {
+        return Err("Codex metadata lineage contains a non-paginated rollout".to_string());
+    }
+    logical_session_info(base_path, ancestor, cache, seen).map(Some)
 }
 
 fn is_current_paginated_rollout(base_path: &Path, info: &SessionInfo) -> bool {

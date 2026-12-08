@@ -1,5 +1,6 @@
 use super::{CodexRolloutHeader, CodexSessionListing};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -63,11 +64,23 @@ fn indexed_source(session_id: &str, include_project: bool) -> Option<CodexSessio
         return None;
     }
     let project_path = if include_project {
-        // The listing validates every continuation ancestor before exposing its project.
+        let cwd = header.cwd.filter(|cwd| !cwd.trim().is_empty())?;
         if header.history_base.is_some() {
-            return None;
+            if header.history_mode.as_deref() != Some("paginated") {
+                return None;
+            }
+            super::logical_session_ancestor(
+                &base,
+                &path,
+                &header.session_id,
+                header.first_ordinal,
+                header.history_base.as_ref(),
+                &mut super::load_session_metadata_cache(&base),
+                &mut HashSet::new(),
+            )
+            .ok()??;
         }
-        Some(header.cwd.filter(|cwd| !cwd.trim().is_empty())?)
+        Some(cwd)
     } else {
         None
     };
@@ -429,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn session_source_does_not_claim_lineage_validation_or_mask_native_candidate_refusal() {
+    fn session_source_project_proves_ancestry_without_reparsing_the_growing_current_carrier() {
         let (profile, path) = fixture(false);
         let mut ancestor = header(ID);
         ancestor["ordinal"] = json!(0);
@@ -441,7 +454,7 @@ mod tests {
         meta["payload"]["history_mode"] = json!("paginated");
         meta["payload"]["history_base"] =
             json!({"thread_id":OTHER,"end_byte_offset":cutoff,"end_ordinal_exclusive":1});
-        write_rows(&path, &[meta, user()]);
+        write_rows(&path, &[meta.clone(), user()]);
         select(&profile, &path, Some("paginated"));
         assert!(
             load(ID, false).unwrap().is_some(),
@@ -454,11 +467,76 @@ mod tests {
         let ancestor_path =
             path.with_file_name(format!("rollout-2026-10-30T09-00-00-{ID}_{OTHER}.jsonl"));
         write_rows(&ancestor_path, &[ancestor]);
+        write_rows(&path, &[meta.clone(), user(), user()]);
+        SESSION_INFO_PARSE_COUNT.store(0, Ordering::SeqCst);
+        let source = load(ID, true).unwrap().unwrap();
+        assert_eq!(
+            SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst),
+            1,
+            "only the previously uncertified ancestor prefix needs a full metadata parse"
+        );
+        write_rows(&path, &[meta, user(), user(), user()]);
+        SESSION_INFO_PARSE_COUNT.store(0, Ordering::SeqCst);
+        assert_eq!(load(ID, true).unwrap().unwrap(), source);
+        assert_eq!(
+            SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst),
+            0,
+            "appending to the current carrier preserves the ancestor prefix proof"
+        );
         let listing = codex::load_session_metadata_by_id(ID).unwrap().unwrap();
         assert_eq!(listing.project_path, "C:/Fixture");
-        assert_eq!(
-            load(ID, true).unwrap().unwrap(),
-            CodexSessionSource::from_listing(listing, true)
-        );
+        assert_eq!(source, CodexSessionSource::from_listing(listing, true));
+
+        let archive = profile.path().join(".codex/archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let duplicate = archive.join(ancestor_path.file_name().unwrap());
+        fs::copy(&ancestor_path, &duplicate).unwrap();
+        assert!(indexed_source(ID, true).is_none());
+        assert!(load(ID, true).unwrap().is_none());
+        fs::remove_file(&duplicate).unwrap();
+
+        fs::write(&ancestor_path, b"{}\n").unwrap();
+        assert!(indexed_source(ID, true).is_none());
+        assert!(load(ID, true).unwrap().is_none());
+        assert!(load(ID, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn session_source_project_revalidates_nested_ancestors_after_a_cache_hit() {
+        let (profile, current_path) = fixture(false);
+        let oldest_id = "01a0903e-6b82-7df3-8892-5e67623a4b9d";
+        let ancestor_path = |id: &str| {
+            current_path.with_file_name(format!("rollout-2026-10-29T10-00-00-{ID}_{id}.jsonl"))
+        };
+        let oldest_path = ancestor_path(oldest_id);
+        let middle_path = ancestor_path(OTHER);
+        let mut page = header(ID);
+        page["ordinal"] = json!(0);
+        page["payload"]["history_mode"] = json!("paginated");
+        write_rows(&oldest_path, &[page.clone()]);
+        for (previous_id, previous_path, path, ordinal) in [
+            (oldest_id, &oldest_path, &middle_path, 1),
+            (OTHER, &middle_path, &current_path, 2),
+        ] {
+            page["ordinal"] = json!(ordinal);
+            page["payload"]["history_base"] = json!({
+                "thread_id":previous_id, "end_byte_offset":fs::metadata(previous_path).unwrap().len(),
+                "end_ordinal_exclusive":ordinal
+            });
+            write_rows(path, &[page.clone()]);
+        }
+        select(&profile, &current_path, Some("paginated"));
+        assert!(indexed_source(ID, true).is_some());
+        assert!(indexed_source(ID, true).is_some());
+
+        let mut changed = header(ID);
+        changed["ordinal"] = json!(9);
+        changed["payload"]["history_mode"] = json!("paginated");
+        write_rows(&oldest_path, &[changed, user()]);
+        assert!(indexed_source(ID, true).is_none());
+        assert!(load(ID, true).unwrap().is_none());
+        fs::remove_file(&oldest_path).unwrap();
+        assert!(indexed_source(ID, true).is_none());
+        assert!(load(ID, true).unwrap().is_none());
     }
 }
