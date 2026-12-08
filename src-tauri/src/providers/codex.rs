@@ -263,6 +263,7 @@ struct CodexHistoryBase {
 #[derive(Clone, Debug)]
 struct CodexRolloutHeader {
     session_id: String,
+    cwd: Option<String>,
     forked_from_id: Option<String>,
     allow_final_response: bool,
     subagent_provenance: Option<SubagentProvenance>,
@@ -2125,6 +2126,7 @@ fn parse_rollout_header(bytes: &[u8]) -> Result<Option<CodexRolloutHeader>, Stri
         };
         header = Some(Ok(CodexRolloutHeader {
             allow_final_response: owns_final_response(payload),
+            cwd: payload.get("cwd").and_then(Value::as_str).map(String::from),
             session_id: payload
                 .get("id")
                 .and_then(Value::as_str)

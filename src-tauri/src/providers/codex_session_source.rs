@@ -14,28 +14,35 @@ pub(crate) struct CodexSessionSource {
     file_path: String,
     is_hidden: bool,
     is_archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_path: Option<String>,
 }
 
-impl From<CodexSessionListing> for CodexSessionSource {
-    fn from(listed: CodexSessionListing) -> Self {
+impl CodexSessionSource {
+    fn from_listing(listed: CodexSessionListing, include_project: bool) -> Self {
         Self {
             provider: "codex",
             actual_session_id: listed.session.actual_session_id,
             file_path: listed.session.file_path,
             is_hidden: false,
             is_archived: listed.is_archived,
+            project_path: include_project.then_some(listed.project_path),
         }
     }
 }
 
-pub(crate) fn load(session_id: &str) -> Result<Option<CodexSessionSource>, String> {
-    if let Some(source) = indexed_source(session_id) {
+pub(crate) fn load(
+    session_id: &str,
+    include_project: bool,
+) -> Result<Option<CodexSessionSource>, String> {
+    if let Some(source) = indexed_source(session_id, include_project) {
         return Ok(Some(source));
     }
-    super::load_session_metadata_by_id(session_id).map(|listed| listed.map(Into::into))
+    Ok(super::load_session_metadata_by_id(session_id)?
+        .map(|row| CodexSessionSource::from_listing(row, include_project)))
 }
 
-fn indexed_source(session_id: &str) -> Option<CodexSessionSource> {
+fn indexed_source(session_id: &str, include_project: bool) -> Option<CodexSessionSource> {
     if !super::is_canonical_session_id(session_id) {
         return None;
     }
@@ -43,6 +50,10 @@ fn indexed_source(session_id: &str) -> Option<CodexSessionSource> {
     crate::utils::require_absolute_path(&base, "Codex base path").ok()?;
     let base = PathBuf::from(base);
     let (selection, path) = super::indexed_rollout_selection(&base, session_id)?;
+    // A readable zstd header alone cannot establish that the full selected carrier decodes.
+    if include_project && !super::is_plain_rollout(&path) {
+        return None;
+    }
     let path_text = path.to_str()?;
     let archived = super::exact_rollout_path_provenance(&base, path_text).ok()??;
     let canonical_path = path.canonicalize().ok()?;
@@ -51,6 +62,15 @@ fn indexed_source(session_id: &str) -> Option<CodexSessionSource> {
     if header.session_id != session_id || !supported_header(&path, &header) {
         return None;
     }
+    let project_path = if include_project {
+        // The listing validates every continuation ancestor before exposing its project.
+        if header.history_base.is_some() {
+            return None;
+        }
+        Some(header.cwd.filter(|cwd| !cwd.trim().is_empty())?)
+    } else {
+        None
+    };
     let (confirmed_selection, confirmed_path) =
         super::indexed_rollout_selection(&base, session_id)?;
     if selection.rollout_path != confirmed_selection.rollout_path
@@ -68,6 +88,7 @@ fn indexed_source(session_id: &str) -> Option<CodexSessionSource> {
         file_path: path_text.to_string(),
         is_hidden: false,
         is_archived: archived,
+        project_path,
     })
 }
 
@@ -170,7 +191,8 @@ mod tests {
     }
 
     fn expected() -> Result<Option<CodexSessionSource>, String> {
-        codex::load_session_metadata_by_id(ID).map(|listed| listed.map(Into::into))
+        Ok(codex::load_session_metadata_by_id(ID)?
+            .map(|row| CodexSessionSource::from_listing(row, false)))
     }
 
     #[test]
@@ -186,12 +208,54 @@ mod tests {
                 .join(codex::SESSION_METADATA_CACHE_FILENAME),
         )
         .unwrap();
-        let source = load(ID).unwrap();
+        let source = load(ID, false).unwrap();
         assert_eq!(source, ordinary);
         assert_eq!(SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst), 0);
         let fields = serde_json::to_value(source.unwrap()).unwrap();
         assert_eq!(fields.as_object().unwrap().len(), 5);
         assert_eq!(fields["provider"], "codex");
+    }
+
+    #[test]
+    fn session_source_project_uses_the_current_first_header_without_loading_summaries() {
+        let (profile, path) = fixture(true);
+        select(&profile, &path, Some("paginated"));
+        for directory in ["C:/First", "C:/Moved project"] {
+            let mut meta = header(ID);
+            meta["ordinal"] = json!(0);
+            meta["payload"]["history_mode"] = json!("paginated");
+            meta["payload"]["cwd"] = json!(directory);
+            write_rows(&path, &[meta, header(OTHER), user()]);
+            SESSION_INFO_PARSE_COUNT.store(0, Ordering::SeqCst);
+            let source = load(ID, true).unwrap().unwrap();
+            assert_eq!(SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst), 0);
+            assert_eq!(source.project_path.as_deref(), Some(directory));
+            assert!(source.is_archived);
+            let listing = codex::load_session_metadata_by_id(ID).unwrap().unwrap();
+            assert_eq!(source, CodexSessionSource::from_listing(listing, true));
+        }
+    }
+
+    #[test]
+    fn session_source_project_uses_the_last_context_when_the_header_has_no_cwd() {
+        let (profile, path) = fixture(false);
+        select(&profile, &path, None);
+        let no_cwd = json!({"type":"session_meta","payload":{"id":ID}});
+        let context = |cwd: &str| json!({"type":"turn_context","payload":{"cwd":cwd}});
+        write_rows(
+            &path,
+            &[no_cwd.clone(), context("C:/Old"), context("C:/Current")],
+        );
+        assert!(indexed_source(ID, true).is_none());
+        assert_eq!(
+            load(ID, true).unwrap().unwrap().project_path.as_deref(),
+            Some("C:/Current")
+        );
+        write_rows(&path, &[no_cwd, user()]);
+        assert_eq!(
+            load(ID, true).unwrap().unwrap().project_path.as_deref(),
+            Some("unknown")
+        );
     }
 
     #[test]
@@ -201,32 +265,45 @@ mod tests {
         let compressed = path.with_extension("jsonl.zst");
         fs::write(&compressed, zstd::encode_all(bytes.as_slice(), 1).unwrap()).unwrap();
         select(&profile, &path, None);
-        assert_eq!(load(ID), expected());
-        assert_eq!(load(ID).unwrap().unwrap().file_path, path.to_string_lossy());
+        assert_eq!(load(ID, false), expected());
+        assert_eq!(
+            load(ID, false).unwrap().unwrap().file_path,
+            path.to_string_lossy()
+        );
         fs::remove_file(&path).unwrap();
-        assert_eq!(load(ID), expected());
-        let source = load(ID).unwrap().unwrap();
+        assert_eq!(load(ID, false), expected());
+        let source = load(ID, false).unwrap().unwrap();
         assert_eq!(source.file_path, compressed.to_string_lossy());
         assert!(source.is_archived);
+        assert!(indexed_source(ID, true).is_none());
+        let listing = codex::load_session_metadata_by_id(ID).unwrap().unwrap();
+        assert_eq!(
+            load(ID, true).unwrap().unwrap(),
+            CodexSessionSource::from_listing(listing, true)
+        );
         fs::write(&path, bytes).unwrap();
         select(&profile, &compressed, None);
-        assert_eq!(load(ID).unwrap().unwrap().file_path, path.to_string_lossy());
+        assert_eq!(
+            load(ID, false).unwrap().unwrap().file_path,
+            path.to_string_lossy()
+        );
     }
 
     #[test]
     fn session_source_fallback_preserves_metaless_no_index_and_ambiguity() {
         let (profile, path) = fixture(false);
-        assert_eq!(load(ID), expected());
+        assert_eq!(load(ID, false), expected());
         write_rows(&path, &[user()]);
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_some());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_some());
         select(&profile, &path, None);
-        assert_eq!(load(ID), expected());
+        assert_eq!(load(ID, false), expected());
         fs::remove_file(profile.path().join(".codex/state_5.sqlite")).unwrap();
         let other = path.with_file_name(format!("rollout-2026-10-30T11-00-00-{ID}.jsonl"));
         fs::copy(&path, other).unwrap();
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap_err().contains("ambiguous"));
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap_err().contains("ambiguous"));
+        assert!(load(ID, true).unwrap_err().contains("ambiguous"));
     }
 
     #[test]
@@ -234,11 +311,11 @@ mod tests {
         let (profile, path) = fixture(false);
         select(&profile, &path, None);
         write_rows(&path, &[header(OTHER), header(ID), user()]);
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_none());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_none());
         write_rows(&path, &[header(ID), header(OTHER), user()]);
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_some());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_some());
     }
 
     #[test]
@@ -247,8 +324,8 @@ mod tests {
         let missing =
             path.with_file_name(format!("rollout-2026-10-30T11-00-00-{ID}_{OTHER}.jsonl"));
         select(&profile, &missing, Some("paginated"));
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_none());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_none());
     }
 
     #[test]
@@ -264,7 +341,7 @@ mod tests {
         let selected = path.clone();
         select(&profile, &selected, None);
         SESSION_INFO_PARSE_COUNT.store(0, Ordering::SeqCst);
-        let fast = load(ID).unwrap();
+        let fast = load(ID, false).unwrap();
         assert_eq!(SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst), 0);
         assert_eq!(fast, expected().unwrap());
     }
@@ -286,8 +363,8 @@ mod tests {
             format!("not-json\n{{\"type\":\"session_meta\"}}\n{row}"),
         ] {
             fs::write(&path, bytes).unwrap();
-            assert!(indexed_source(ID).is_none());
-            assert_eq!(load(ID), expected());
+            assert!(indexed_source(ID, false).is_none());
+            assert_eq!(load(ID, false), expected());
         }
     }
 
@@ -304,9 +381,9 @@ mod tests {
         fs::write(&compressed, bytes).unwrap();
         fs::remove_file(&path).unwrap();
         select(&profile, &path, None);
-        assert!(indexed_source(ID).is_none());
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_some());
+        assert!(indexed_source(ID, false).is_none());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_some());
     }
 
     #[test]
@@ -321,30 +398,30 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         select(&profile, &compressed, Some("paginated"));
-        assert!(indexed_source(ID).is_none());
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_none());
+        assert!(indexed_source(ID, false).is_none());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_none());
         let outside = profile
             .path()
             .join(format!("rollout-2026-10-30T10-00-00-{ID}.jsonl"));
         write_rows(&outside, &[header(ID), user()]);
         select(&profile, &outside, Some("paginated"));
-        assert!(indexed_source(ID).is_none());
-        assert_eq!(load(ID), expected());
-        assert!(load(ID).unwrap().is_none());
+        assert!(indexed_source(ID, false).is_none());
+        assert_eq!(load(ID, false), expected());
+        assert!(load(ID, false).unwrap().is_none());
     }
 
     #[test]
     fn session_source_selected_rotation_and_archive_change_are_live() {
         let (profile, path) = fixture(false);
         select(&profile, &path, None);
-        let first = load(ID).unwrap().unwrap();
+        let first = load(ID, false).unwrap().unwrap();
         let archive = profile.path().join(".codex").join("archived_sessions");
         fs::create_dir_all(&archive).unwrap();
         let next = archive.join(format!("rollout-2026-10-30T11-00-00-{ID}_{OTHER}.jsonl"));
         fs::copy(&path, &next).unwrap();
         select(&profile, &next, None);
-        let second = load(ID).unwrap().unwrap();
+        let second = load(ID, false).unwrap().unwrap();
         assert_ne!(first.file_path, second.file_path);
         assert!(!first.is_archived);
         assert!(second.is_archived);
@@ -354,19 +431,34 @@ mod tests {
     #[test]
     fn session_source_does_not_claim_lineage_validation_or_mask_native_candidate_refusal() {
         let (profile, path) = fixture(false);
+        let mut ancestor = header(ID);
+        ancestor["ordinal"] = json!(0);
+        ancestor["payload"]["history_mode"] = json!("paginated");
+        ancestor["payload"]["cwd"] = json!("C:/Ancestor");
+        let cutoff = serde_json::to_vec(&ancestor).unwrap().len() + 1;
         let mut meta = header(ID);
         meta["ordinal"] = json!(1);
         meta["payload"]["history_mode"] = json!("paginated");
         meta["payload"]["history_base"] =
-            json!({"thread_id":OTHER,"end_byte_offset":10,"end_ordinal_exclusive":1});
+            json!({"thread_id":OTHER,"end_byte_offset":cutoff,"end_ordinal_exclusive":1});
         write_rows(&path, &[meta, user()]);
         select(&profile, &path, Some("paginated"));
         assert!(
-            load(ID).unwrap().is_some(),
+            load(ID, false).unwrap().is_some(),
             "source only observes the selected carrier"
         );
         assert!(expected().unwrap().is_none());
         assert!(codex::load_session_metadata_by_path(path.to_str().unwrap()).is_err());
         assert!(codex::load_messages(path.to_str().unwrap()).is_err());
+        assert!(load(ID, true).unwrap().is_none());
+        let ancestor_path =
+            path.with_file_name(format!("rollout-2026-10-30T09-00-00-{ID}_{OTHER}.jsonl"));
+        write_rows(&ancestor_path, &[ancestor]);
+        let listing = codex::load_session_metadata_by_id(ID).unwrap().unwrap();
+        assert_eq!(listing.project_path, "C:/Fixture");
+        assert_eq!(
+            load(ID, true).unwrap().unwrap(),
+            CodexSessionSource::from_listing(listing, true)
+        );
     }
 }

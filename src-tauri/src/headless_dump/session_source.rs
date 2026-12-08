@@ -4,19 +4,29 @@ use crate::providers::codex;
 use std::collections::HashMap;
 
 const COMMAND: &str = "--session-source";
-const USAGE: &str = "Usage: --session-source <canonical-session-uuid> --provider codex [--format json] [--output <new-file>]";
+const USAGE: &str = "Usage: --session-source <canonical-session-uuid> --provider codex [--include-project] [--format json] [--output <new-file>]";
 
 struct Options {
     session_id: String,
+    include_project: bool,
 }
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
         let mut values = HashMap::new();
+        let mut include_project = false;
         let mut index = 1;
         while let Some(argument) = args.get(index) {
             if argument.len() > 32_768 || argument.chars().any(char::is_control) {
                 return Err("Invalid bounded argument");
+            }
+            if argument == "--include-project" {
+                if include_project {
+                    return Err("Repeated singleton option");
+                }
+                include_project = true;
+                index += 1;
+                continue;
             }
             let flag = argument.split('=').next().unwrap_or_default();
             if !matches!(flag, COMMAND | "--provider" | "--format" | "--output") {
@@ -41,7 +51,10 @@ impl Options {
         if values.get("--format").is_some_and(|value| value != "json") {
             return Err("Only JSON format is supported");
         }
-        Ok(Self { session_id })
+        Ok(Self {
+            session_id,
+            include_project,
+        })
     }
 }
 
@@ -61,7 +74,7 @@ pub fn run_session_source(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match codex::load_session_source(&options.session_id) {
+    match codex::load_session_source(&options.session_id, options.include_project) {
         Ok(source) => emit_read_only_audit_json(
             args,
             &Envelope {
@@ -119,6 +132,9 @@ mod tests {
             args(&["--dump-session", ID]),
             args(&["--task-id", ID]),
             args(&["--prompt-state-cache"]),
+            args(&["--include-project", "--include-project"]),
+            args(&["--include-project=true"]),
+            args(&["--include-project", "true"]),
             args(&["unexpected"]),
         ] {
             let mut invalid = base.clone();
@@ -152,7 +168,10 @@ mod tests {
         let root = profile.path().join(".codex").join("sessions");
         fs::create_dir_all(&root).unwrap();
         let path = root.join(format!("rollout-2026-10-30T10-00-00-{ID}.jsonl"));
-        let content = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID}}));
+        let content = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":ID, "cwd":"C:/Fixture"}})
+        );
         fs::write(&path, &content).unwrap();
         let output = profile.path().join("source.json");
         let argv = args(&[
@@ -172,6 +191,15 @@ mod tests {
         );
         assert_eq!(run_session_source(&argv), 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        let project_output = profile.path().join("project-source.json");
+        let mut project_args = argv.clone();
+        *project_args.last_mut().unwrap() = project_output.to_string_lossy().into_owned();
+        project_args.push("--include-project".to_string());
+        assert_eq!(run_session_source(&project_args), 0);
+        let project: Value = serde_json::from_slice(&fs::read(&project_output).unwrap()).unwrap();
+        let mut expected = value;
+        expected["source"]["project_path"] = json!("C:/Fixture");
+        assert_eq!(project, expected);
         let null_output = profile.path().join("missing.json");
         assert_eq!(
             run_session_source(&args(&[
@@ -214,5 +242,9 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("codex-session-source-v1")));
+        assert!(value["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("codex-session-project-source-v1")));
     }
 }
