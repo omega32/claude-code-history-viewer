@@ -4,27 +4,37 @@ use crate::providers::codex;
 use std::collections::HashMap;
 
 const COMMAND: &str = "--session-source";
-const USAGE: &str = "Usage: --session-source <canonical-session-uuid> --provider codex [--include-project] [--format json] [--output <new-file>]";
+const USAGE: &str = "Usage: --session-source <canonical-session-uuid> --provider codex [--include-project [--require-unique-listed-id]] [--format json] [--output <new-file>]";
 
 struct Options {
     session_id: String,
     include_project: bool,
+    require_unique_listed_id: bool,
 }
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
         let mut values = HashMap::new();
         let mut include_project = false;
+        let mut require_unique_listed_id = false;
         let mut index = 1;
         while let Some(argument) = args.get(index) {
             if argument.len() > 32_768 || argument.chars().any(char::is_control) {
                 return Err("Invalid bounded argument");
             }
-            if argument == "--include-project" {
-                if include_project {
+            if matches!(
+                argument.as_str(),
+                "--include-project" | "--require-unique-listed-id"
+            ) {
+                let switch = if argument == "--include-project" {
+                    &mut include_project
+                } else {
+                    &mut require_unique_listed_id
+                };
+                if *switch {
                     return Err("Repeated singleton option");
                 }
-                include_project = true;
+                *switch = true;
                 index += 1;
                 continue;
             }
@@ -51,9 +61,13 @@ impl Options {
         if values.get("--format").is_some_and(|value| value != "json") {
             return Err("Only JSON format is supported");
         }
+        if require_unique_listed_id && !include_project {
+            return Err("Unique listing proof requires --include-project");
+        }
         Ok(Self {
             session_id,
             include_project,
+            require_unique_listed_id,
         })
     }
 }
@@ -74,7 +88,12 @@ pub fn run_session_source(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match codex::load_session_source(&options.session_id, options.include_project) {
+    let result = if options.require_unique_listed_id {
+        Ok(codex::unique_indexed_project_source(&options.session_id))
+    } else {
+        codex::load_session_source(&options.session_id, options.include_project)
+    };
+    match result {
         Ok(source) => emit_read_only_audit_json(
             args,
             &Envelope {
@@ -135,6 +154,13 @@ mod tests {
             args(&["--include-project", "--include-project"]),
             args(&["--include-project=true"]),
             args(&["--include-project", "true"]),
+            args(&["--require-unique-listed-id"]),
+            args(&["--include-project", "--require-unique-listed-id=true"]),
+            args(&[
+                "--include-project",
+                "--require-unique-listed-id",
+                "--require-unique-listed-id",
+            ]),
             args(&["unexpected"]),
         ] {
             let mut invalid = base.clone();

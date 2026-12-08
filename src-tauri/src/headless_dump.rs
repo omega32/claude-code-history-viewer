@@ -54,6 +54,8 @@ mod prompt_candidates;
 pub use prompt_candidates::run_dump_session_prompt_candidates;
 mod session_source;
 pub use session_source::run_session_source;
+mod indexed_sessions;
+pub use indexed_sessions::run_if_requested as run_indexed_session_query;
 
 /// Contract version of the headless JSON surface. Bump on a breaking change to
 /// the commands or their output shapes so callers can assert compatibility.
@@ -237,6 +239,7 @@ pub fn run_capabilities(args: &[String]) -> i32 {
             "prompt-semantics-revision-v1",
             "codex-session-source-v1",
             "codex-session-project-source-v1",
+            "codex-indexed-session-ids-v1",
             "supplemental-history-v1",
             "claude-session-archive-v1",
             "hermes-backup-v1",
@@ -1001,7 +1004,8 @@ timestamps, message_count, ids). With --project <path> only that project's\n\
 sessions are listed (path is the provider storage dir, e.g. a folder under\n\
 ~/.claude/projects); otherwise sessions across all of the provider's projects\n\
 are returned. Each session is also stamped with `project_path` (the decoded\n\
-project directory) when known. --provider defaults to 'claude'.";
+project directory) when known. --provider defaults to 'claude'.\n\
+Use --list-sessions --provider codex --indexed-ids-only for checkpointed UUID candidates.";
 
 const METADATA_USAGE: &str = "Usage: --session-metadata <session-id|session-path> [--provider <name>] [--format json] [--output <file>]\n\n\
 Return one authoritative session-listing row, or null when the session is no\n\
@@ -2420,6 +2424,54 @@ mod tests {
     }
 
     #[test]
+    fn codex_indexed_ids_uses_both_transports_without_writing_provider_state() {
+        let profile = crate::profile_paths::TestProfile::new().unwrap();
+        std::fs::create_dir_all(profile.path().join(".codex/sessions")).unwrap();
+        let output = profile.path().join("result.json");
+        let argv = args(&[
+            "viewer",
+            "--list-sessions",
+            "--provider",
+            "codex",
+            "--indexed-ids-only",
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(run_indexed_session_query(&argv[..5]), Some(0));
+        assert_eq!(run_indexed_session_query(&argv), Some(0));
+        let envelope: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(
+            envelope,
+            json!({"schemaVersion":1,"kind":"indexed-session-ids","provider":"codex","ids":[]})
+        );
+        assert_eq!(run_indexed_session_query(&argv), Some(1));
+        let row_out = profile.path().join("row.json");
+        let row = args(&[
+            "viewer",
+            "--session-source",
+            "00000000-0000-4000-8000-000000000000",
+            "--provider",
+            "codex",
+            "--include-project",
+            "--require-unique-listed-id",
+            "--format",
+            "json",
+            "--output",
+            row_out.to_str().unwrap(),
+        ]);
+        assert_eq!(run_indexed_session_query(&row[..7]), Some(0));
+        assert_eq!(run_indexed_session_query(&row), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(row_out).unwrap()).unwrap(),
+            json!({"schemaVersion":1,"kind":"session-source","source":null})
+        );
+        assert!(!profile
+            .path()
+            .join(".codex/.claude-code-history-viewer-session-cache.json")
+            .exists());
+    }
+
+    #[test]
     fn snapshot_envelope_serializes_provider_source_dependencies() {
         let value = serde_json::to_value(SessionSnapshotEnvelope::Unchanged {
             cursor: "cursor".to_string(),
@@ -2499,6 +2551,7 @@ mod tests {
             "prompt-semantics-revision-v1",
             "codex-session-source-v1",
             "codex-session-project-source-v1",
+            "codex-indexed-session-ids-v1",
             "supplemental-history-v1",
             "claude-session-archive-v1",
             "hermes-backup-v1",

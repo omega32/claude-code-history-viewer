@@ -20,7 +20,7 @@ pub(crate) struct CodexSessionSource {
 }
 
 impl CodexSessionSource {
-    fn from_listing(listed: CodexSessionListing, include_project: bool) -> Self {
+    pub(super) fn from_listing(listed: CodexSessionListing, include_project: bool) -> Self {
         Self {
             provider: "codex",
             actual_session_id: listed.session.actual_session_id,
@@ -60,30 +60,10 @@ fn indexed_source(session_id: &str, include_project: bool) -> Option<CodexSessio
     let canonical_path = path.canonicalize().ok()?;
     let before = super::session_info_fingerprint(&path)?;
     let header = bounded_header(&path).ok()??;
-    if header.session_id != session_id || !supported_header(&path, &header) {
+    if header.session_id != session_id {
         return None;
     }
-    let project_path = if include_project {
-        let cwd = header.cwd.filter(|cwd| !cwd.trim().is_empty())?;
-        if header.history_base.is_some() {
-            if header.history_mode.as_deref() != Some("paginated") {
-                return None;
-            }
-            super::logical_session_ancestor(
-                &base,
-                &path,
-                &header.session_id,
-                header.first_ordinal,
-                header.history_base.as_ref(),
-                &mut super::load_session_metadata_cache(&base),
-                &mut HashSet::new(),
-            )
-            .ok()??;
-        }
-        Some(cwd)
-    } else {
-        None
-    };
+    let source = source_from_header(&base, &path, archived, include_project, header, None)?;
     let (confirmed_selection, confirmed_path) =
         super::indexed_rollout_selection(&base, session_id)?;
     if selection.rollout_path != confirmed_selection.rollout_path
@@ -95,10 +75,57 @@ fn indexed_source(session_id: &str, include_project: bool) -> Option<CodexSessio
     {
         return None;
     }
+    Some(source)
+}
+
+pub(super) fn source_from_header(
+    base: &Path,
+    path: &Path,
+    archived: bool,
+    include_project: bool,
+    header: CodexRolloutHeader,
+    cached: Option<&mut super::CodexSessionMetadataCache>,
+) -> Option<CodexSessionSource> {
+    if !supported_header(path, &header) {
+        return None;
+    }
+    let project_path = if include_project {
+        let cwd = header.cwd.filter(|cwd| !cwd.trim().is_empty())?;
+        if let Some(bound) = header.history_base.as_ref() {
+            if header.history_mode.as_deref() != Some("paginated") {
+                return None;
+            }
+            let mut from_disk;
+            let cache = if let Some(cache) = cached {
+                cache
+            } else {
+                from_disk = super::load_session_metadata_cache(base);
+                &mut from_disk
+            };
+            let ancestor = super::logical_session_ancestor(
+                base,
+                path,
+                &header.session_id,
+                header.first_ordinal,
+                Some(bound),
+                cache,
+                &mut HashSet::new(),
+            )
+            .ok()??;
+            // The full listing checks its summed message count. Each selected record uses
+            // at least one byte, so the physical extent safely bounds the omitted count.
+            ancestor
+                .message_count
+                .checked_add(usize::try_from(std::fs::metadata(path).ok()?.len()).ok()?)?;
+        }
+        Some(cwd)
+    } else {
+        None
+    };
     Some(CodexSessionSource {
         provider: "codex",
         actual_session_id: header.session_id,
-        file_path: path_text.to_string(),
+        file_path: path.to_str()?.to_string(),
         is_hidden: false,
         is_archived: archived,
         project_path,
@@ -119,7 +146,7 @@ fn supported_header(path: &Path, header: &CodexRolloutHeader) -> bool {
     }
 }
 
-fn bounded_header(path: &Path) -> Result<Option<CodexRolloutHeader>, String> {
+pub(super) fn bounded_header(path: &Path) -> Result<Option<CodexRolloutHeader>, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     if super::is_plain_rollout(path) {
         header_from_reader(file)
@@ -260,6 +287,7 @@ mod tests {
             &[no_cwd.clone(), context("C:/Old"), context("C:/Current")],
         );
         assert!(indexed_source(ID, true).is_none());
+        assert!(codex::unique_indexed_project_source(ID).is_none());
         assert_eq!(
             load(ID, true).unwrap().unwrap().project_path.as_deref(),
             Some("C:/Current")
@@ -479,6 +507,10 @@ mod tests {
         SESSION_INFO_PARSE_COUNT.store(0, Ordering::SeqCst);
         assert_eq!(load(ID, true).unwrap().unwrap(), source);
         assert_eq!(
+            codex::unique_indexed_project_source(ID).as_ref(),
+            Some(&source)
+        );
+        assert_eq!(
             SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst),
             0,
             "appending to the current carrier preserves the ancestor prefix proof"
@@ -492,11 +524,13 @@ mod tests {
         let duplicate = archive.join(ancestor_path.file_name().unwrap());
         fs::copy(&ancestor_path, &duplicate).unwrap();
         assert!(indexed_source(ID, true).is_none());
+        assert!(codex::unique_indexed_project_source(ID).is_none());
         assert!(load(ID, true).unwrap().is_none());
         fs::remove_file(&duplicate).unwrap();
 
         fs::write(&ancestor_path, b"{}\n").unwrap();
         assert!(indexed_source(ID, true).is_none());
+        assert!(codex::unique_indexed_project_source(ID).is_none());
         assert!(load(ID, true).unwrap().is_none());
         assert!(load(ID, false).unwrap().is_some());
     }

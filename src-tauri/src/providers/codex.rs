@@ -8,6 +8,10 @@ mod prompt_state;
 mod session_source;
 pub(crate) use session_source::{load as load_session_source, CodexSessionSource};
 
+#[path = "codex_indexed_sessions.rs"]
+mod indexed_sessions;
+pub(crate) use indexed_sessions::{indexed_session_ids, unique_indexed_project_source};
+
 #[cfg(test)]
 #[path = "codex_prompt_prototype.rs"]
 mod prompt_prototype;
@@ -253,7 +257,7 @@ struct SqliteTitle {
     history_mode: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct CodexHistoryBase {
     thread_id: String,
     end_ordinal_exclusive: u64,

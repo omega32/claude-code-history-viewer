@@ -99,6 +99,9 @@ pub fn run() {
     // with no display.
     {
         let args: Vec<String> = std::env::args().collect();
+        if let Some(status) = headless_dump::run_indexed_session_query(&args) {
+            std::process::exit(status);
+        }
         if args.iter().any(|argument| {
             argument == "--session-source" || argument.starts_with("--session-source=")
         }) {
