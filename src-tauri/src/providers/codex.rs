@@ -1891,7 +1891,8 @@ fn probe_cached_session_info(
         }
     }
 
-    let info = extract_session_info(rollout_path)?;
+    let prior = key.as_ref().and_then(|key| old.entries.get(key));
+    let (info, append) = read_listing_cache_miss(rollout_path, before, prior)?;
     let after = session_info_fingerprint(rollout_path);
     let mut cache_updated = false;
     if let (Some(key), Some(before), Some(after)) = (key, before, after) {
@@ -1901,12 +1902,78 @@ fn probe_cached_session_info(
                 CachedSessionInfo {
                     fingerprint: after,
                     info: info.clone(),
+                    append,
                 },
             );
             cache_updated = true;
         }
     }
     Ok((info, cache_updated))
+}
+
+// Small files are cheaper to scan directly. A checkpoint is meaningful only at
+// a completed JSONL boundary in a stable, uncompressed physical carrier.
+const MIN_LISTING_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_listing_cache_miss(
+    path: &Path,
+    fingerprint: Option<SessionInfoFingerprint>,
+    prior: Option<&CachedSessionInfo>,
+) -> Result<(SessionInfo, Option<ListingAppendCheckpoint>), String> {
+    let bytes = read_rollout_bytes(path)?;
+    let created = if matches!(bytes, RolloutBytes::Mapped(_))
+        && bytes.len() >= MIN_LISTING_CHECKPOINT_BYTES
+        && bytes.ends_with(b"\n")
+        && fingerprint.is_some_and(|stamp| stamp.file_size == bytes.len() as u64)
+    {
+        fs::metadata(path)
+            .ok()
+            .and_then(|m| m.created().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+    } else {
+        None
+    };
+    let Some(created) = created else {
+        return extract_session_info_from_bytes(path, &bytes).map(|info| (info, None));
+    };
+
+    let candidate = prior.and_then(|entry| {
+        let checkpoint = entry.append.as_ref()?;
+        let end = usize::try_from(entry.fingerprint.file_size).ok()?;
+        (checkpoint.created == created
+            && end < bytes.len()
+            && bytes.get(end.checked_sub(1)?) == Some(&b'\n'))
+        .then_some((entry, checkpoint, end))
+    });
+    let (prefix, appended) = bytes.split_at(candidate.map_or(0, |(_, _, end)| end));
+    let mut hash = blake3::Hasher::new();
+    update_rollout_hash(&mut hash, prefix);
+    let seed = candidate.and_then(|(entry, checkpoint, _)| {
+        (listing_checkpoint_seal(&hash, &entry.info, checkpoint.origins).as_deref()
+            == Some(checkpoint.seal.as_str()))
+        .then(|| (entry.info.clone(), checkpoint.origins))
+    });
+    let records = if seed.is_some() { appended } else { &bytes };
+    let (info, origins) = scan_listing_records(path, records, seed)?;
+    update_rollout_hash(&mut hash, appended);
+    let checkpoint =
+        listing_checkpoint_seal(&hash, &info, origins).map(|seal| ListingAppendCheckpoint {
+            created,
+            origins,
+            seal,
+        });
+    Ok((info, checkpoint))
+}
+
+fn listing_checkpoint_seal(
+    prefix: &blake3::Hasher,
+    info: &SessionInfo,
+    origins: ListingOrigins,
+) -> Option<String> {
+    let mut hash = prefix.clone();
+    hash.update(b"\0codex-listing-append-v1\0");
+    serde_json::to_writer(&mut hash, &(info, origins)).ok()?;
+    Some(hash.finalize().to_hex().to_string())
 }
 
 // Codex generates these filenames itself, always lowercase — a
@@ -2207,7 +2274,7 @@ fn validate_session_path(session_path: &Path, raw_session_path: &str) -> Result<
 /// Session metadata extracted from rollout files. `pub(crate)` so providers
 /// that share the Codex rollout format (e.g. Open Interpreter) can reuse the
 /// extractors below.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct SessionInfo {
     pub(crate) session_id: String,
     #[serde(default)]
@@ -2251,6 +2318,24 @@ struct SessionInfoFingerprint {
 struct CachedSessionInfo {
     fingerprint: SessionInfoFingerprint,
     info: SessionInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    append: Option<ListingAppendCheckpoint>,
+}
+
+// The displayed id, cwd and summary can come from fallbacks. An append can
+// supply the first authoritative metadata or user event after a cached scan.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+struct ListingOrigins {
+    seen_meta: bool,
+    meta_has_cwd: bool,
+    authored_summary: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ListingAppendCheckpoint {
+    created: std::time::Duration,
+    origins: ListingOrigins,
+    seal: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -4729,8 +4814,15 @@ const MIN_PARALLEL_LINEAGE_HASH_BYTES: usize = 8 * 1024 * 1024;
 const LINEAGE_HASH_WINDOW_BYTES: usize = 32 * 1024 * 1024;
 
 fn hash_lineage_bytes(bytes: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    update_rollout_hash(&mut hasher, bytes);
+    hasher.finalize()
+}
+
+fn update_rollout_hash(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     if bytes.len() < MIN_PARALLEL_LINEAGE_HASH_BYTES {
-        return blake3::hash(bytes);
+        hasher.update(bytes);
+        return;
     }
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let Some(pool) = POOL.get_or_init(|| {
@@ -4746,9 +4838,9 @@ fn hash_lineage_bytes(bytes: &[u8]) -> blake3::Hash {
             .build()
             .ok()
     }) else {
-        return blake3::hash(bytes);
+        hasher.update(bytes);
+        return;
     };
-    let mut hasher = blake3::Hasher::new();
     // Bound parallel page faults to one ordered window instead of scattering
     // reads across a gigabyte-scale mapping on cold Windows storage.
     pool.install(|| {
@@ -4756,7 +4848,6 @@ fn hash_lineage_bytes(bytes: &[u8]) -> blake3::Hash {
             hasher.update_rayon(window);
         }
     });
-    hasher.finalize()
 }
 
 fn encode_snapshot_cursor(cursor: &CodexSnapshotCursor) -> Result<String, String> {
@@ -6071,6 +6162,7 @@ fn bounded_session_info(
     let entry = CachedSessionInfo {
         fingerprint: after.ok_or("Codex metadata ancestor has no fingerprint")?,
         info: info.clone(),
+        append: None,
     };
     merge_session_metadata_cache_entry(base_path, path, key.clone(), entry.clone());
     cache.entries.insert(key, entry);
@@ -6405,33 +6497,25 @@ pub(crate) fn extract_session_info(rollout_path: &Path) -> Result<SessionInfo, S
 
 fn extract_session_info_from_bytes(
     rollout_path: &Path,
-    mmap: &[u8],
+    bytes: &[u8],
 ) -> Result<SessionInfo, String> {
-    #[cfg(test)]
-    SESSION_INFO_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
-    let ranges = find_line_ranges(mmap);
+    scan_listing_records(rollout_path, bytes, None).map(|(info, _)| info)
+}
 
-    let mut session_id = String::new();
-    let rollout_id = rollout_file_identity(rollout_path).map(|identity| identity.rollout_id);
-    let mut meta_seen = false;
-    let mut history_mode = None;
-    let mut history_base = None;
-    let mut first_ordinal = None;
-    let mut cwd = None;
-    let mut source = None;
-    let mut forked_from_id = None;
-    let mut subagent_provenance = None;
-    let mut turn_context_cwd = None;
-    let mut model = None;
-    let mut message_count = 0usize;
-    let mut first_time = String::new();
-    let mut last_time = String::new();
-    let mut has_tool_use = false;
-    let mut authored_summary = None;
-    let mut fallback_summary = None;
+fn scan_listing_records(
+    rollout_path: &Path,
+    bytes: &[u8],
+    seed: Option<(SessionInfo, ListingOrigins)>,
+) -> Result<(SessionInfo, ListingOrigins), String> {
+    #[cfg(test)]
+    if seed.is_none() {
+        SESSION_INFO_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    let (mut info, mut origins) = seed.unwrap_or_default();
+    let ranges = find_line_ranges(bytes);
 
     for &(start, end) in &ranges {
-        let line = &mmap[start..end];
+        let line = &bytes[start..end];
         let mut buf = line.to_vec();
         let val: Value = match simd_json::from_slice(&mut buf) {
             Ok(v) => v,
@@ -6446,33 +6530,33 @@ fn extract_session_info_from_bytes(
             // forked rollout contains the source's session_meta as history
             // after its own — taking the last one misfiles the session under
             // the source cwd (issue #451).
-            "session_meta" if !meta_seen => {
-                meta_seen = true;
-                first_ordinal = val.get("ordinal").and_then(Value::as_u64);
+            "session_meta" if !origins.seen_meta => {
+                origins.seen_meta = true;
+                info.first_ordinal = val.get("ordinal").and_then(Value::as_u64);
                 if let Some(payload) = val.get("payload") {
-                    session_id = payload
+                    info.session_id = payload
                         .get("id")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    cwd = payload
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    source = payload.get("source").cloned();
-                    subagent_provenance =
+                    if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                        info.cwd = Some(cwd.to_owned());
+                        origins.meta_has_cwd = true;
+                    }
+                    info.entrypoint = codex_entrypoint(payload.get("source"));
+                    info.subagent_provenance =
                         codex_subagent_provenance(val.get("timestamp"), payload.get("source"));
-                    forked_from_id = payload
+                    info.forked_from_id = payload
                         .get("forked_from_id")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|id| !id.is_empty())
                         .map(String::from);
-                    history_mode = payload
+                    info.history_mode = payload
                         .get("history_mode")
                         .and_then(Value::as_str)
                         .map(String::from);
-                    history_base = match payload.get("history_base") {
+                    info.history_base = match payload.get("history_base") {
                         Some(Value::Null) | None => None,
                         Some(value) => Some(
                             serde_json::from_value(value.clone())
@@ -6483,32 +6567,37 @@ fn extract_session_info_from_bytes(
             }
             "turn_context" => {
                 if let Some(payload) = val.get("payload") {
-                    if model.is_none() {
-                        model = payload
+                    if info.model.is_none() {
+                        info.model = payload
                             .get("model")
                             .and_then(|v| v.as_str())
                             .map(String::from);
                     }
                     // Last turn_context wins — the fallback cwd for
                     // rollouts without any session_meta (issue #451).
-                    if let Some(tc_cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
-                        turn_context_cwd = Some(tc_cwd.to_string());
+                    if !origins.meta_has_cwd {
+                        if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                            info.cwd = Some(cwd.to_owned());
+                        }
                     }
                 }
             }
             "event_msg" => {
-                if authored_summary.is_none() {
+                if !origins.authored_summary {
                     let payload = val.get("payload");
                     if payload
                         .and_then(|item| item.get("type"))
                         .and_then(Value::as_str)
                         == Some("user_message")
                     {
-                        authored_summary = payload
+                        if let Some(text) = payload
                             .and_then(|item| item.get("message"))
                             .and_then(Value::as_str)
                             .filter(|text| !text.is_empty())
-                            .map(truncate_preview_text);
+                        {
+                            info.summary = Some(truncate_preview_text(text));
+                            origins.authored_summary = true;
+                        }
                     }
                 }
             }
@@ -6516,7 +6605,7 @@ fn extract_session_info_from_bytes(
                 if let Some(payload) = val.get("payload") {
                     let item_type = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if item_type == "message" {
-                        message_count += 1;
+                        info.message_count += 1;
 
                         let ts = payload
                             .get("created_at")
@@ -6525,21 +6614,21 @@ fn extract_session_info_from_bytes(
                             .unwrap_or("")
                             .to_string();
 
-                        if first_time.is_empty() && !ts.is_empty() {
-                            first_time.clone_from(&ts);
+                        if info.first_message_time.is_empty() && !ts.is_empty() {
+                            info.first_message_time.clone_from(&ts);
                         }
                         if !ts.is_empty() {
-                            last_time.clone_from(&ts);
+                            info.last_message_time.clone_from(&ts);
                         }
 
                         // Event-less legacy or incomplete rollouts cannot prove
                         // authorship. Keep their first user-role item as a fail-open
                         // fallback; a structurally authored event wins when present.
-                        if fallback_summary.is_none() {
+                        if info.summary.is_none() {
                             if let Some(role) = payload.get("role").and_then(|r| r.as_str()) {
                                 if role == "user" {
                                     if let Some(text) = extract_text_from_content(payload) {
-                                        fallback_summary = Some(text);
+                                        info.summary = Some(text);
                                     }
                                 }
                             }
@@ -6549,12 +6638,12 @@ fn extract_session_info_from_bytes(
                         || item_type == "custom_tool_call"
                         || item_type == "web_search_call"
                     {
-                        has_tool_use = true;
-                        message_count += 1;
+                        info.has_tool_use = true;
+                        info.message_count += 1;
                     } else if item_type == "function_call_output"
                         || item_type == "custom_tool_call_output"
                     {
-                        message_count += 1;
+                        info.message_count += 1;
                     }
                 }
             }
@@ -6562,42 +6651,17 @@ fn extract_session_info_from_bytes(
         }
     }
 
-    let last_modified = if last_time.is_empty() {
+    if info.session_id.is_empty() {
+        info.session_id = session_id_from_rollout_filename(rollout_path).unwrap_or_default();
+    }
+    info.rollout_id = rollout_file_identity(rollout_path).map(|identity| identity.rollout_id);
+    info.last_modified = if info.last_message_time.is_empty() {
         file_modified_rfc3339(rollout_path)
     } else {
-        last_time.clone()
+        info.last_message_time.clone()
     };
-
-    // Meta-less rollout fallbacks (issue #451 follow-up): session id from
-    // the filename, cwd from the last turn_context.
-    if session_id.is_empty() {
-        if let Some(id) = session_id_from_rollout_filename(rollout_path) {
-            session_id = id;
-        }
-    }
-    if cwd.is_none() {
-        cwd = turn_context_cwd;
-    }
-
-    Ok(SessionInfo {
-        session_id,
-        rollout_id,
-        history_mode,
-        history_base,
-        first_ordinal,
-        cwd,
-        entrypoint: codex_entrypoint(source.as_ref()),
-        forked_from_id,
-        subagent_provenance,
-        model,
-        message_count,
-        first_message_time: first_time,
-        last_message_time: last_time,
-        last_modified,
-        file_path: rollout_path.to_string_lossy().to_string(),
-        has_tool_use,
-        summary: authored_summary.or(fallback_summary),
-    })
+    info.file_path = rollout_path.to_string_lossy().into_owned();
+    Ok((info, origins))
 }
 
 fn truncate_preview_text(text: &str) -> String {
@@ -8827,6 +8891,149 @@ mod tests {
         assert!(error.contains("symbolic link or reparse point"));
     }
 
+    fn write_large_listing_fixture(path: &Path) {
+        let mut bytes = br#"{"type":"event_msg","payload":{}}"#.to_vec();
+        bytes.resize(MIN_LISTING_CHECKPOINT_BYTES, b' ');
+        bytes.push(b'\n');
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn check_listing_scan(
+        path: &Path,
+        prior: Option<&CachedSessionInfo>,
+        expect_full: bool,
+    ) -> CachedSessionInfo {
+        let fingerprint = session_info_fingerprint(path).unwrap();
+        let before = SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst);
+        let (info, append) = read_listing_cache_miss(path, Some(fingerprint), prior).unwrap();
+        assert_eq!(
+            SESSION_INFO_PARSE_COUNT.load(Ordering::SeqCst) - before,
+            usize::from(expect_full),
+        );
+        let full = extract_session_info(path).unwrap();
+        assert_eq!(info.file_path, full.file_path);
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            serde_json::to_value(full).unwrap()
+        );
+        let entry = CachedSessionInfo {
+            fingerprint,
+            info,
+            append,
+        };
+        serde_json::from_slice(&serde_json::to_vec(&entry).unwrap()).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn listing_checkpoint_applies_late_metadata_and_authored_summary_across_appends() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp
+            .path()
+            .join("rollout-2026-12-08T12-00-00-11111111-1111-4111-8111-111111111111.jsonl");
+        write_large_listing_fixture(&path);
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"turn_context","payload":{"cwd":"early"}}),
+                json!({"type":"response_item","timestamp":"one","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fallback"}]}}),
+            ],
+        );
+        let first = check_listing_scan(&path, None, true);
+        let supports_checkpoint = fs::metadata(&path).unwrap().created().is_ok();
+        assert_eq!(first.append.is_some(), supports_checkpoint);
+        assert_eq!(first.info.summary.as_deref(), Some("fallback"));
+        assert_eq!(first.info.cwd.as_deref(), Some("early"));
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"turn_context","payload":{"cwd":"later","model":"first-model"}}),
+                json!({"type":"response_item","timestamp":"ignored","payload":{"type":"message","created_at":null}}),
+            ],
+        );
+        let next = check_listing_scan(&path, Some(&first), !supports_checkpoint);
+        assert_eq!(next.info.cwd.as_deref(), Some("later"));
+        assert_eq!(next.info.last_message_time, "one");
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"session_meta","ordinal":41,"payload":{"id":"owner","cwd":"owner-project","source":"vscode","forked_from_id":"parent"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"authored"}}),
+                json!({"type":"response_item","timestamp":"ignored","payload":{"type":"message","created_at":"two"}}),
+                json!({"type":"response_item","payload":{"type":"function_call"}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output"}}),
+            ],
+        );
+        let authored = check_listing_scan(&path, Some(&next), !supports_checkpoint);
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":"replayed","history_base":false}}),
+                json!({"type":"turn_context","payload":{"cwd":"ignored","model":"ignored"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"later prompt"}}),
+            ],
+        );
+        let last = check_listing_scan(&path, Some(&authored), !supports_checkpoint);
+        assert_eq!(last.info.session_id, "owner");
+        assert_eq!(last.info.summary.as_deref(), Some("authored"));
+        assert_eq!(last.info.cwd.as_deref(), Some("owner-project"));
+        assert_eq!(last.info.model.as_deref(), Some("first-model"));
+        assert_eq!(last.info.last_message_time, "two");
+        assert_eq!(last.info.message_count, 5);
+        assert!(last.info.has_tool_use);
+    }
+
+    #[test]
+    #[serial]
+    fn listing_checkpoint_reparses_unverified_state_rewrites_truncations_and_partial_lines() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("rollout-changes.jsonl");
+        write_large_listing_fixture(&path);
+        let first = check_listing_scan(&path, None, true);
+        append_rollout_lines(
+            &path,
+            &[json!({"type":"event_msg","payload":{"type":"user_message","message":"real"}})],
+        );
+        let mut damaged = first.clone();
+        damaged.info.message_count += 7;
+        check_listing_scan(&path, Some(&damaged), true);
+        let mut legacy: Value = serde_json::to_value(&first).unwrap();
+        legacy.as_object_mut().unwrap().remove("append");
+        let legacy: CachedSessionInfo = serde_json::from_value(legacy).unwrap();
+        check_listing_scan(&path, Some(&legacy), true);
+        let mut replaced = first.clone();
+        if let Some(checkpoint) = replaced.append.as_mut() {
+            checkpoint.created = std::time::Duration::ZERO;
+        }
+        check_listing_scan(&path, Some(&replaced), true);
+        let mut rewritten = fs::read(&path).unwrap();
+        rewritten[MIN_LISTING_CHECKPOINT_BYTES / 2] = b'\t';
+        fs::write(&path, &rewritten).unwrap();
+        let current = check_listing_scan(&path, Some(&first), true);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"type":"response_item","payload":{"type":"mess"#)
+            .unwrap();
+        let partial = check_listing_scan(&path, Some(&current), true);
+        assert!(partial.append.is_none());
+        file.write_all(b"age\"}}\n").unwrap();
+        drop(file);
+        let completed = check_listing_scan(&path, Some(&partial), true);
+        assert_eq!(completed.info.message_count, 1);
+        fs::write(&path, b"{}\n").unwrap();
+        assert!(check_listing_scan(&path, Some(&completed), true)
+            .append
+            .is_none());
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::encode_all(rewritten.as_slice(), 1).unwrap(),
+        )
+        .unwrap();
+        assert!(check_listing_scan(&compressed, Some(&first), true)
+            .append
+            .is_none());
+    }
+
     #[test]
     #[serial]
     fn all_session_metadata_cache_reuses_stable_rollouts_and_refreshes_changes() {
@@ -9144,6 +9351,7 @@ mod tests {
                     fingerprint: session_info_fingerprint(&rollout)
                         .expect("rollout should have a fingerprint"),
                     info: extract_session_info(&rollout).expect("rollout should parse"),
+                    append: None,
                 };
                 barrier.wait();
                 merge_session_metadata_cache_entry(&base_path, &rollout, key, entry);
