@@ -170,7 +170,7 @@ struct CodexParserCheckpoint {
     detached_active_lanes: Vec<CodexDetachedActiveLane>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CodexSnapshotCursor {
     version: u32,
     provider: String,
@@ -237,6 +237,7 @@ struct CodexParseOutcome {
     source_spans: Vec<(usize, usize)>,
     diagnostics: Vec<CodexAuthorshipDiagnostic>,
     checkpoint: CodexParserCheckpoint,
+    completed_task_replay: Option<(CodexParserCheckpoint, Vec<CodexQuestionReplyProof>)>,
     accepted_len: usize,
     accepted_source_line: usize,
     question_reply_proofs: Vec<CodexQuestionReplyProof>,
@@ -3962,6 +3963,7 @@ fn parse_rollout_slice_capturing(
     let mut previous_source_line = source_line_base;
     let mut diagnostics = Vec::new();
     let slice_base_replace_from = checkpoint.replace_from;
+    let mut previous_checkpoint = None;
     let mut accepted_len = usize::try_from(checkpoint.byte_offset).map_err(|_| ())?;
     let mut accepted_source_line = checkpoint.source_line;
     let mut question_reply_proofs = Vec::new();
@@ -4752,13 +4754,17 @@ fn parse_rollout_slice_capturing(
                             let next_offset = ranges
                                 .get(range_index + 1)
                                 .map_or(bytes.len(), |&(next_start, _)| next_start);
-                            checkpoint = CodexParserCheckpoint {
+                            let next = CodexParserCheckpoint {
                                 byte_offset: u64::try_from(next_offset).map_err(|_| ())?,
                                 replace_from: slice_base_replace_from + messages.len(),
                                 source_line,
                                 state: state.clone(),
                                 detached_active_lanes,
                             };
+                            if next.replace_from > checkpoint.replace_from {
+                                previous_checkpoint = Some(checkpoint);
+                            }
+                            checkpoint = next;
                         }
                     }
                 }
@@ -4794,12 +4800,30 @@ fn parse_rollout_slice_capturing(
         }
     }
 
+    // Live keeps the last conversation turn after a reopen but discards its private raw
+    // records. A cursor at EOF cannot supply that overlap when the next prompt arrives.
+    let count = slice_base_replace_from + messages.len();
+    let completed_task_replay = previous_checkpoint
+        .filter(|previous| {
+            let replay_count = count.saturating_sub(previous.replace_from);
+            checkpoint.replace_from == count
+                && replay_count <= (count / 16).min(512)
+                && (accepted_len as u64).saturating_sub(previous.byte_offset) <= 16 * 1024 * 1024
+                && previous.detached_active_lanes.is_empty()
+                && checkpoint.detached_active_lanes.is_empty()
+        })
+        .map(|previous| {
+            let first =
+                question_reply_proofs.partition_point(|p| p.source_line <= previous.source_line);
+            (previous, question_reply_proofs[first..].to_vec())
+        });
     question_reply_proofs.retain(|proof| proof.source_line > checkpoint.source_line);
     Ok(CodexParseOutcome {
         messages,
         source_spans,
         diagnostics,
         checkpoint,
+        completed_task_replay,
         accepted_len,
         accepted_source_line,
         question_reply_proofs,
@@ -4925,25 +4949,110 @@ pub(crate) fn snapshot_cursor_source_dependencies(
         .filter(|paths: &Vec<String>| !paths.is_empty()))
 }
 
+fn encode_refresh_cursor(
+    cursor: CodexSnapshotCursor,
+    replay: Option<(CodexParserCheckpoint, Vec<CodexQuestionReplyProof>)>,
+    window_offset: u64,
+    carrier_start: u64,
+) -> Result<(String, usize), String> {
+    let earlier = replay.and_then(|(mut checkpoint, proofs)| {
+        let offset = window_offset.checked_add(checkpoint.byte_offset)?;
+        if offset < carrier_start {
+            return None;
+        }
+        checkpoint.byte_offset = offset;
+        let candidate = CodexSnapshotCursor {
+            checkpoint,
+            question_reply_proofs: proofs,
+            ..cursor.clone()
+        };
+        let encoded = encode_snapshot_cursor(&candidate).ok()?;
+        // Leave room for paths and flags within the Windows process command-line limit.
+        (encoded.len() <= 16 * 1024).then_some((encoded, candidate.checkpoint.replace_from))
+    });
+    match earlier {
+        Some(pair) => Ok(pair),
+        None => Ok((
+            encode_snapshot_cursor(&cursor)?,
+            cursor.checkpoint.replace_from,
+        )),
+    }
+}
+
+fn parse_snapshot_slice(
+    bytes: &[u8],
+    ranges: &[(usize, usize)],
+    checkpoint: CodexParserCheckpoint,
+    replay: Option<CodexReplayContext<'_>>,
+) -> Result<CodexParseOutcome, ()> {
+    let source_line = checkpoint.source_line;
+    let base = checkpoint.replace_from;
+    let mut outcome = parse_rollout_slice(
+        bytes,
+        ranges,
+        checkpoint.state.clone(),
+        checkpoint,
+        replay,
+        source_line,
+    )?;
+    if let Some((previous, proofs)) = &outcome.completed_task_replay {
+        let offset = usize::try_from(previous.byte_offset).map_err(|_| ())?;
+        let tail = &bytes[offset..outcome.accepted_len];
+        let mut local = previous.clone();
+        local.byte_offset = 0;
+        // A late result can amend a call before the proposed boundary. Prove the
+        // bounded replay on the actual bytes before offering it on future reads.
+        let verified = parse_rollout_slice(
+            tail,
+            &find_line_ranges(tail),
+            local.state.clone(),
+            local,
+            Some(CodexReplayContext {
+                question_reply_proofs: proofs,
+                accepted_len: tail.len(),
+            }),
+            previous.source_line,
+        )
+        .is_ok_and(|replayed| {
+            message_vectors_match(
+                &outcome.messages[previous.replace_from - base..],
+                &replayed.messages,
+            )
+            .unwrap_or(false)
+        });
+        if !verified {
+            outcome.completed_task_replay = None;
+        }
+    }
+    Ok(outcome)
+}
+
 fn cursor_for(
     canonical_path: &Path,
     bytes: &[u8],
     checkpoint: CodexParserCheckpoint,
     accepted_source_line: usize,
     question_reply_proofs: Vec<CodexQuestionReplyProof>,
+    replay: Option<(CodexParserCheckpoint, Vec<CodexQuestionReplyProof>)>,
 ) -> Result<String, String> {
-    encode_snapshot_cursor(&CodexSnapshotCursor {
-        version: SNAPSHOT_CURSOR_VERSION,
-        provider: "codex".to_string(),
-        canonical_path: canonical_path.to_string_lossy().into_owned(),
-        accepted_len: u64::try_from(bytes.len())
-            .map_err(|_| "Codex rollout is too large to cursor".to_string())?,
-        accepted_digest: digest_bytes(bytes),
-        accepted_source_line,
-        question_reply_proofs,
-        checkpoint,
-        lineage: None,
-    })
+    encode_refresh_cursor(
+        CodexSnapshotCursor {
+            version: SNAPSHOT_CURSOR_VERSION,
+            provider: "codex".to_string(),
+            canonical_path: canonical_path.to_string_lossy().into_owned(),
+            accepted_len: u64::try_from(bytes.len())
+                .map_err(|_| "Codex rollout is too large to cursor".to_string())?,
+            accepted_digest: digest_bytes(bytes),
+            accepted_source_line,
+            question_reply_proofs,
+            checkpoint,
+            lineage: None,
+        },
+        replay,
+        0,
+        0,
+    )
+    .map(|(encoded, _)| encoded)
 }
 
 fn is_plain_rollout(path: &Path) -> bool {
@@ -5044,16 +5153,14 @@ impl CodexReplayCapture {
         let ranges = find_line_ranges(&self.bytes);
         let mut checkpoint = cursor.checkpoint.clone();
         checkpoint.byte_offset = 0;
-        parse_rollout_slice(
+        parse_snapshot_slice(
             &self.bytes,
             &ranges,
-            cursor.checkpoint.state.clone(),
             checkpoint,
             Some(CodexReplayContext {
                 question_reply_proofs: &cursor.question_reply_proofs,
                 accepted_len: self.accepted_len - self.offset,
             }),
-            cursor.checkpoint.source_line,
         )
     }
 
@@ -5133,10 +5240,9 @@ fn complete_paginated_snapshot(
         state: state.clone(),
         detached_active_lanes: Vec::new(),
     };
-    let outcome =
-        parse_rollout_slice(&bytes, &ranges, state, checkpoint, None, 0).map_err(|()| {
-            "Codex paginated rollout unexpectedly referenced an earlier prefix".to_string()
-        })?;
+    let outcome = parse_snapshot_slice(&bytes, &ranges, checkpoint, None).map_err(|()| {
+        "Codex paginated rollout unexpectedly referenced an earlier prefix".to_string()
+    })?;
     let original_len = outcome.messages.len();
     let messages = finalize_snapshot_messages(outcome.messages);
     let cursor = if messages.len() == original_len && is_plain_rollout(canonical_path) {
@@ -5162,17 +5268,25 @@ fn complete_paginated_snapshot(
         current.accepted_len = u64::try_from(accepted_len)
             .map_err(|_| "Codex rollout is too large to cursor".to_string())?;
         current.accepted_digest = accepted_digest;
-        Some(encode_snapshot_cursor(&CodexSnapshotCursor {
-            version: SNAPSHOT_CURSOR_VERSION,
-            provider: "codex".to_string(),
-            canonical_path: canonical_path.to_string_lossy().into_owned(),
-            accepted_len: current.accepted_len,
-            accepted_digest: current.accepted_digest.clone(),
-            accepted_source_line: outcome.accepted_source_line,
-            question_reply_proofs: outcome.question_reply_proofs,
-            checkpoint: outcome.checkpoint,
-            lineage: Some(lineage),
-        })?)
+        Some(
+            encode_refresh_cursor(
+                CodexSnapshotCursor {
+                    version: SNAPSHOT_CURSOR_VERSION,
+                    provider: "codex".to_string(),
+                    canonical_path: canonical_path.to_string_lossy().into_owned(),
+                    accepted_len: current.accepted_len,
+                    accepted_digest: current.accepted_digest.clone(),
+                    accepted_source_line: outcome.accepted_source_line,
+                    question_reply_proofs: outcome.question_reply_proofs,
+                    checkpoint: outcome.checkpoint,
+                    lineage: Some(lineage),
+                },
+                outcome.completed_task_replay,
+                0,
+                current_prefix_len as u64,
+            )?
+            .0,
+        )
     } else {
         None
     };
@@ -5354,7 +5468,6 @@ fn load_paginated_snapshot(
         .ok_or_else(|| "Codex paginated checkpoint exceeds its lineage".to_string())?;
     outcome.checkpoint.byte_offset = u64::try_from(next_checkpoint_offset)
         .map_err(|_| "Codex paginated checkpoint is too large to cursor".to_string())?;
-    let cursor_replace_from = outcome.checkpoint.replace_from;
     let original_len = outcome.messages.len();
     let messages = finalize_snapshot_messages(outcome.messages);
     if messages.len() != original_len {
@@ -5370,17 +5483,22 @@ fn load_paginated_snapshot(
     current.accepted_len = u64::try_from(next_accepted_len)
         .map_err(|_| "Codex rollout is too large to cursor".to_string())?;
     current.accepted_digest.clone_from(&full_digest);
-    let next_cursor = encode_snapshot_cursor(&CodexSnapshotCursor {
-        version: SNAPSHOT_CURSOR_VERSION,
-        provider: "codex".to_string(),
-        canonical_path: canonical_path.to_string_lossy().into_owned(),
-        accepted_len: current.accepted_len,
-        accepted_digest: full_digest,
-        accepted_source_line: outcome.accepted_source_line,
-        question_reply_proofs: outcome.question_reply_proofs,
-        checkpoint: outcome.checkpoint,
-        lineage: Some(next_lineage),
-    })?;
+    let (next_cursor, cursor_replace_from) = encode_refresh_cursor(
+        CodexSnapshotCursor {
+            version: SNAPSHOT_CURSOR_VERSION,
+            provider: "codex".to_string(),
+            canonical_path: canonical_path.to_string_lossy().into_owned(),
+            accepted_len: current.accepted_len,
+            accepted_digest: full_digest,
+            accepted_source_line: outcome.accepted_source_line,
+            question_reply_proofs: outcome.question_reply_proofs,
+            checkpoint: outcome.checkpoint,
+            lineage: Some(next_lineage),
+        },
+        outcome.completed_task_replay,
+        checkpoint_window_base as u64,
+        current_prefix_len as u64,
+    )?;
 
     Ok(SessionSnapshotLoad::Replace {
         replace_from,
@@ -5417,7 +5535,7 @@ fn complete_snapshot_from_path(
         state: state.clone(),
         detached_active_lanes: Vec::new(),
     };
-    let outcome = parse_rollout_slice(&mmap, &ranges, state, checkpoint, None, 0)
+    let outcome = parse_snapshot_slice(&mmap, &ranges, checkpoint, None)
         .map_err(|()| "Codex complete parse unexpectedly crossed its prefix".to_string())?;
     let after = fs::metadata(canonical_path).map_err(|error| error.to_string())?;
     let original_len = outcome.messages.len();
@@ -5430,6 +5548,7 @@ fn complete_snapshot_from_path(
                 outcome.checkpoint.clone(),
                 outcome.accepted_source_line,
                 outcome.question_reply_proofs,
+                outcome.completed_task_replay,
             )?)
         } else {
             None
@@ -5562,24 +5681,28 @@ pub(crate) fn load_session_snapshot(
         .byte_offset
         .checked_add(outcome.checkpoint.byte_offset)
         .ok_or_else(|| "Codex checkpoint exceeds its carrier".to_string())?;
-    let cursor_replace_from = outcome.checkpoint.replace_from;
     let original_len = outcome.messages.len();
     let messages = finalize_snapshot_messages(outcome.messages);
     if messages.len() != original_len {
         return complete_snapshot_from_path(&canonical_path, "post-normalization-count-changed");
     }
-    let next_cursor = encode_snapshot_cursor(&CodexSnapshotCursor {
-        version: SNAPSHOT_CURSOR_VERSION,
-        provider: "codex".to_string(),
-        canonical_path: canonical_path.to_string_lossy().into_owned(),
-        accepted_len: u64::try_from(next_accepted_len)
-            .map_err(|_| "Codex rollout is too large to cursor".to_string())?,
-        accepted_digest: full_digest,
-        accepted_source_line: outcome.accepted_source_line,
-        question_reply_proofs: outcome.question_reply_proofs,
-        checkpoint: outcome.checkpoint,
-        lineage: None,
-    })?;
+    let (next_cursor, cursor_replace_from) = encode_refresh_cursor(
+        CodexSnapshotCursor {
+            version: SNAPSHOT_CURSOR_VERSION,
+            provider: "codex".to_string(),
+            canonical_path: canonical_path.to_string_lossy().into_owned(),
+            accepted_len: u64::try_from(next_accepted_len)
+                .map_err(|_| "Codex rollout is too large to cursor".to_string())?,
+            accepted_digest: full_digest,
+            accepted_source_line: outcome.accepted_source_line,
+            question_reply_proofs: outcome.question_reply_proofs,
+            checkpoint: outcome.checkpoint,
+            lineage: None,
+        },
+        outcome.completed_task_replay,
+        cursor.checkpoint.byte_offset,
+        0,
+    )?;
 
     Ok(SessionSnapshotLoad::Replace {
         replace_from,
@@ -10566,6 +10689,128 @@ mod tests {
             message_values(&finalized_snapshot),
             message_values(&finalized_fresh)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn snapshot_replays_a_bounded_completed_task_after_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        let mut lines = snapshot_fixture_prefix("replay-after-reopen");
+        let close = lines.pop().unwrap();
+        assert_eq!(close["payload"]["type"], "task_complete");
+        lines.extend(
+            (0..1000).map(|i| assistant_message_line("2026-07-29T10:00:05Z", i, "history")),
+        );
+        lines.push(close);
+        let path = write_rollout_lines(&sessions, "rollout-replay-after-reopen.jsonl", &lines);
+        let name = path.to_string_lossy();
+        let SessionSnapshotLoad::Full {
+            messages: prefix, ..
+        } = load_session_snapshot(&name, None).unwrap()
+        else {
+            panic!("expected full history");
+        };
+        assert!(prefix.len() < 1024);
+        let task_event = |kind: &str, id: &str| {
+            json!({
+                "timestamp":"2026-07-29T10:01:00Z","type":"event_msg","payload":{"type":kind,"turn_id":id}
+            })
+        };
+        append_rollout_lines(
+            &path,
+            &[
+                task_event("task_started", "second"),
+                async_question_call(),
+                json!({"type":"event_msg","timestamp":"2026-07-29T10:01:01Z","payload":{"type":"item_completed","turn_id":"second","item":{"type":"UserMessage","id":"answer","content":[{"type":"text","text":async_question_reply()}]}}}),
+                task_event("task_complete", "second"),
+            ],
+        );
+        let SessionSnapshotLoad::Full {
+            messages: mut cached,
+            cursor: Some(cursor),
+            cursor_replace_from: Some(boundary),
+            ..
+        } = load_session_snapshot(&name, None).unwrap()
+        else {
+            panic!("expected reusable checkpoint");
+        };
+        assert_eq!(boundary, prefix.len());
+        assert_eq!(
+            decode_snapshot_cursor(&cursor)
+                .unwrap()
+                .question_reply_proofs
+                .len(),
+            1
+        );
+        append_rollout_lines(
+            &path,
+            &[
+                task_event("task_started", "third"),
+                assistant_message_line("2026-07-29T10:02:00Z", 1101, "next"),
+            ],
+        );
+        let SessionSnapshotLoad::Replace {
+            replace_from,
+            messages,
+            cursor,
+            ..
+        } = load_session_snapshot(&name, Some(&cursor)).unwrap()
+        else {
+            panic!("expected replacement after reopen");
+        };
+        assert_eq!(replace_from, prefix.len());
+        cached.truncate(replace_from);
+        cached.extend(messages);
+        assert_snapshot_matches_fresh(&cached, &path);
+        let before_large_task = cached.len();
+        let mut large = (1102..1702)
+            .map(|i| assistant_message_line("2026-07-29T10:02:01Z", i, "large task"))
+            .collect::<Vec<_>>();
+        large.push(
+            json!({"type":"response_item","timestamp":"2026-07-29T10:02:02Z","payload":{
+                "type":"function_call","call_id":"delayed","name":"exec_command","arguments":"{}"
+            }}),
+        );
+        large.push(task_event("task_complete", "third"));
+        append_rollout_lines(&path, &large);
+        let SessionSnapshotLoad::Replace {
+            replace_from,
+            messages,
+            cursor_replace_from,
+            ..
+        } = load_session_snapshot(&name, Some(&cursor)).unwrap()
+        else {
+            panic!("expected replacement for completed task");
+        };
+        cached.truncate(replace_from);
+        cached.extend(messages);
+        assert!(cached.len() > before_large_task + 512);
+        assert_eq!(cursor_replace_from, cached.len());
+        assert_snapshot_matches_fresh(&cached, &path);
+
+        append_rollout_lines(
+            &path,
+            &[
+                task_event("task_started", "fourth"),
+                json!({"type":"response_item","timestamp":"2026-07-29T10:03:00Z","payload":{
+                    "type":"function_call_output","call_id":"delayed","output":"late result"
+                }}),
+                task_event("task_complete", "fourth"),
+            ],
+        );
+        let SessionSnapshotLoad::Full {
+            messages,
+            cursor_replace_from: Some(boundary),
+            ..
+        } = load_session_snapshot(&name, None).unwrap()
+        else {
+            panic!("expected a safe checkpoint after the late result");
+        };
+        assert_eq!(boundary, messages.len());
+        assert_snapshot_matches_fresh(&messages, &path);
     }
 
     #[test]
