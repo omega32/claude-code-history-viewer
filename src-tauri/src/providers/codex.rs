@@ -2109,7 +2109,7 @@ fn verify_lineage_prefix(
             if proof.encoded_len == encoded.len() as u64 {
                 let identity = CodexEncodedIdentity {
                     len: encoded.len() as u64,
-                    digest: hash_lineage_bytes(&encoded),
+                    digest: hash_rollout_bytes(&encoded),
                 };
                 if identity
                     .bind_prefix(segment.accepted_len, &segment.accepted_digest)
@@ -2126,7 +2126,7 @@ fn verify_lineage_prefix(
         return Ok(false);
     };
     if accepted_len > bytes.len()
-        || BASE64_URL_SAFE_NO_PAD.encode(hash_lineage_bytes(&bytes[..accepted_len]).as_bytes())
+        || BASE64_URL_SAFE_NO_PAD.encode(hash_rollout_bytes(&bytes[..accepted_len]).as_bytes())
             != segment.accepted_digest
     {
         return Ok(false);
@@ -4834,17 +4834,17 @@ fn digest_bytes(bytes: &[u8]) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(blake3::hash(bytes).as_bytes())
 }
 
-const MIN_PARALLEL_LINEAGE_HASH_BYTES: usize = 8 * 1024 * 1024;
-const LINEAGE_HASH_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+const MIN_PARALLEL_ROLLOUT_HASH_BYTES: usize = 8 * 1024 * 1024;
+const ROLLOUT_HASH_WINDOW_BYTES: usize = 32 * 1024 * 1024;
 
-fn hash_lineage_bytes(bytes: &[u8]) -> blake3::Hash {
+fn hash_rollout_bytes(bytes: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     update_rollout_hash(&mut hasher, bytes);
     hasher.finalize()
 }
 
 fn update_rollout_hash(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    if bytes.len() < MIN_PARALLEL_LINEAGE_HASH_BYTES {
+    if bytes.len() < MIN_PARALLEL_ROLLOUT_HASH_BYTES {
         hasher.update(bytes);
         return;
     }
@@ -4868,7 +4868,7 @@ fn update_rollout_hash(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     // Bound parallel page faults to one ordered window instead of scattering
     // reads across a gigabyte-scale mapping on cold Windows storage.
     pool.install(|| {
-        for window in bytes.chunks(LINEAGE_HASH_WINDOW_BYTES) {
+        for window in bytes.chunks(ROLLOUT_HASH_WINDOW_BYTES) {
             hasher.update_rayon(window);
         }
     });
@@ -5122,8 +5122,8 @@ impl CodexReplayCapture {
         // Hash the replayed old tail from the same owned bytes the parser sees;
         // a separate mmap hash could certify a different concurrent observation.
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&bytes[..offset]);
-        hasher.update(&window[..accepted_len - offset]);
+        update_rollout_hash(&mut hasher, &bytes[..offset]);
+        update_rollout_hash(&mut hasher, &window[..accepted_len - offset]);
         if BASE64_URL_SAFE_NO_PAD.encode(hasher.clone().finalize().as_bytes()) != accepted_digest {
             return Err("prefix-mismatch");
         }
@@ -5142,7 +5142,10 @@ impl CodexReplayCapture {
             return None;
         }
         let mut hasher = self.hasher.clone();
-        hasher.update(&self.bytes[self.accepted_len - self.offset..relative_end]);
+        update_rollout_hash(
+            &mut hasher,
+            &self.bytes[self.accepted_len - self.offset..relative_end],
+        );
         Some((
             end,
             BASE64_URL_SAFE_NO_PAD.encode(hasher.finalize().as_bytes()),
@@ -5184,7 +5187,9 @@ impl CodexReplayCapture {
         let (confirmed, confirmation_before) = map_rollout_bytes(path)?;
         if confirmation_before.len() < after.len()
             || accepted_end > confirmed.len()
-            || digest_bytes(&confirmed[..accepted_end]) != expected_digest
+            || BASE64_URL_SAFE_NO_PAD
+                .encode(hash_rollout_bytes(&confirmed[..accepted_end]).as_bytes())
+                != expected_digest
         {
             return Ok(false);
         }
@@ -10481,6 +10486,38 @@ mod tests {
         assert_eq!(capture.bytes, b"new\n{\"partial\":");
         assert_eq!(capture.accepted_prefix(0).unwrap(), (4, digest_bytes(old)));
         assert!(capture.accepted_prefix(capture.bytes.len() + 1).is_none());
+    }
+
+    #[test]
+    fn snapshot_replay_capture_matches_serial_hash_at_unaligned_large_splits() {
+        let offset = ROLLOUT_HASH_WINDOW_BYTES + 17;
+        let accepted = offset + MIN_PARALLEL_ROLLOUT_HASH_BYTES + 29;
+        let end = accepted + MIN_PARALLEL_ROLLOUT_HASH_BYTES + 43;
+        let mut bytes: Vec<u8> = (0..end + 5).map(|i| (i % 251) as u8).collect();
+        for boundary in [offset, accepted, end] {
+            bytes[boundary - 1] = b'\n';
+        }
+        let prior_digest = digest_bytes(&bytes[..accepted]);
+        let capture = CodexReplayCapture::new(&bytes, offset, accepted, &prior_digest).unwrap();
+        assert_eq!(
+            capture.accepted_prefix(end - offset).unwrap(),
+            (end, digest_bytes(&bytes[..end]))
+        );
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("capture.jsonl");
+        fs::write(&path, &bytes).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        assert!(capture.confirm(&path, &before, end - offset).unwrap());
+        bytes[end - 2] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(!capture.confirm(&path, &before, end - offset).unwrap());
+        bytes[offset - 2] ^= 1;
+        assert!(matches!(
+            CodexReplayCapture::new(&bytes, offset, accepted, &prior_digest),
+            Err("prefix-mismatch")
+        ));
     }
 
     #[test]
@@ -19122,21 +19159,21 @@ mod tests {
     }
 
     #[test]
-    fn lineage_hash_matches_serial_digest_across_parallel_and_window_boundaries() {
-        let bytes: Vec<u8> = (0..LINEAGE_HASH_WINDOW_BYTES * 2 + 31)
+    fn rollout_hash_matches_serial_digest_across_parallel_and_window_boundaries() {
+        let bytes: Vec<u8> = (0..ROLLOUT_HASH_WINDOW_BYTES * 2 + 31)
             .map(|index| (index % 251) as u8)
             .collect();
         for len in [
             0,
             1,
-            MIN_PARALLEL_LINEAGE_HASH_BYTES - 1,
-            MIN_PARALLEL_LINEAGE_HASH_BYTES,
-            MIN_PARALLEL_LINEAGE_HASH_BYTES + 1,
-            LINEAGE_HASH_WINDOW_BYTES + 17,
+            MIN_PARALLEL_ROLLOUT_HASH_BYTES - 1,
+            MIN_PARALLEL_ROLLOUT_HASH_BYTES,
+            MIN_PARALLEL_ROLLOUT_HASH_BYTES + 1,
+            ROLLOUT_HASH_WINDOW_BYTES + 17,
             bytes.len(),
         ] {
             assert_eq!(
-                hash_lineage_bytes(&bytes[..len]),
+                hash_rollout_bytes(&bytes[..len]),
                 blake3::hash(&bytes[..len]),
                 "length {len}"
             );
