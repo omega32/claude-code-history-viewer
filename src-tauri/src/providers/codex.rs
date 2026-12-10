@@ -71,8 +71,9 @@ const AUTHORED_USER_SUBTYPE: &str = "authored_user";
 const INJECTED_CONTEXT_SUBTYPE: &str = "injected_context";
 const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
+const ASYNC_DELIVERY_SUBTYPE: &str = "async_delivery";
 pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
-const SNAPSHOT_CURSOR_VERSION: u32 = 26;
+const SNAPSHOT_CURSOR_VERSION: u32 = 27;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -787,6 +788,11 @@ fn non_empty_string(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
+}
+
+fn sole_unambiguous_turn<'a>(active: &'a [String], ambiguous: &HashSet<String>) -> Option<&'a str> {
+    let [turn] = active else { return None };
+    (!ambiguous.contains(turn)).then_some(turn.as_str())
 }
 
 fn merge_codex_message_provenance(
@@ -4202,9 +4208,7 @@ fn parse_rollout_slice_capturing(
                         let explicit_provider_turn_id = codex_authored_turn_id(payload);
                         let exact_provider_turn_id =
                             explicit_provider_turn_id.as_deref().or_else(|| {
-                                (active_turn_order.len() == 1
-                                    && !overlap_ambiguous_turns.contains(&active_turn_order[0]))
-                                .then(|| active_turn_order[0].as_str())
+                                sole_unambiguous_turn(&active_turn_order, &overlap_ambiguous_turns)
                             });
                         let provider_turn_id_was_inferred =
                             explicit_provider_turn_id.is_none() && exact_provider_turn_id.is_some();
@@ -4403,6 +4407,22 @@ fn parse_rollout_slice_capturing(
                         continue;
                     }
                     if event_type == "agent_message" {
+                        if let Some(mut message) = convert_codex_async_delivery(
+                            payload,
+                            &state,
+                            line_timestamp,
+                            source_line,
+                        ) {
+                            let explicit = structural_provider_turn_id(&val);
+                            let owner = explicit.or_else(|| {
+                                sole_unambiguous_turn(&active_turn_order, &overlap_ambiguous_turns)
+                            });
+                            merge_codex_message_provenance(&mut message, owner, None);
+                            if explicit.is_none() && owner.is_some() {
+                                inferred_provider_turn_messages.insert(messages.len());
+                            }
+                            messages.push(message);
+                        }
                         continue;
                     }
 
@@ -4480,19 +4500,16 @@ fn parse_rollout_slice_capturing(
                         }
                     } else if event_type == "image_generation_end" {
                         let explicit_provider_turn_id = non_empty_string(payload.get("turn_id"));
-                        let exact_provider_turn_id =
-                            explicit_provider_turn_id.map(str::to_string).or_else(|| {
-                                (active_turn_order.len() == 1
-                                    && !overlap_ambiguous_turns.contains(&active_turn_order[0]))
-                                .then(|| active_turn_order[0].clone())
-                            });
+                        let exact_provider_turn_id = explicit_provider_turn_id.or_else(|| {
+                            sole_unambiguous_turn(&active_turn_order, &overlap_ambiguous_turns)
+                        });
                         if let Some(provider_turn_id) = exact_provider_turn_id {
                             if let Some(msg) = convert_codex_image_generation_event(
                                 payload,
                                 &state.session_id,
                                 &line_timestamp,
                                 &mut state.msg_counter,
-                                &provider_turn_id,
+                                provider_turn_id,
                             ) {
                                 messages.push(msg);
                                 if explicit_provider_turn_id.is_none() {
@@ -4558,7 +4575,9 @@ fn parse_rollout_slice_capturing(
                             .enumerate()
                             .rev()
                             .find(|(_, message)| {
-                                message.message_type == "assistant" && message.usage.is_none()
+                                message.message_type == "assistant"
+                                    && message.usage.is_none()
+                                    && message.subtype.as_deref() != Some(ASYNC_DELIVERY_SUBTYPE)
                             })
                         else {
                             state.pending_usage = CodexTokenUsage::default();
@@ -4696,6 +4715,8 @@ fn parse_rollout_slice_capturing(
                                         .rev()
                                         .find(|(_, message)| {
                                             message.message_type == "assistant"
+                                                && message.subtype.as_deref()
+                                                    != Some(ASYNC_DELIVERY_SUBTYPE)
                                                 && message
                                                     .data
                                                     .as_ref()
@@ -7345,6 +7366,35 @@ fn convert_codex_file_change_event(
     Some(message)
 }
 
+fn convert_codex_async_delivery(
+    payload: &Value,
+    state: &CodexParserState,
+    timestamp: String,
+    source_line: usize,
+) -> Option<ClaudeMessage> {
+    if payload.get("delivery")?.as_str()? != "async" {
+        return None;
+    }
+    let text = payload
+        .get("message")?
+        .as_str()
+        .filter(|text| !text.trim().is_empty())?;
+    // Source-line identity preserves the fallback IDs of subsequent response items.
+    let mut message = build_codex_message(
+        format!("codex-async-{source_line}"),
+        &state.session_id,
+        timestamp,
+        "assistant",
+        Some("assistant"),
+        Some(serde_json::json!([{"type": "text", "text": text}])),
+        state.current_inference.model.clone(),
+    );
+    message.subtype = Some(ASYNC_DELIVERY_SUBTYPE.to_string());
+    message.inference =
+        (!state.current_inference.is_empty()).then(|| state.current_inference.clone());
+    Some(message)
+}
+
 fn convert_codex_event(
     payload: &Value,
     session_id: &str,
@@ -9817,6 +9867,142 @@ mod tests {
                 {"questionItemId":"[\"request_user_input_async\",\"question-1\",1]","question":"Which format?","answer":"JSON"}
             ])
         )
+    }
+
+    #[test]
+    #[serial]
+    fn async_agent_delivery_survives_fresh_and_incremental_reads_in_source_order() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+        let path = write_snapshot_fixture(&sessions, "async-delivery");
+        let answer = "What do you recommend?";
+        let recommendation = "  Use partial redraw.\n\nKeep this exact.  ";
+        let update = "The automatic selector now handles silence.";
+        let timestamp = "2026-12-10T09:00:02Z";
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":answer}}),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","call_id":"send-1","arguments":json!({"message":recommendation}).to_string()}}),
+            ],
+        );
+        let path_text = path.to_string_lossy();
+        let SessionSnapshotLoad::Full {
+            mut messages,
+            cursor: Some(mut cursor),
+            ..
+        } = load_session_snapshot(&path_text, None).unwrap()
+        else {
+            panic!("expected a full seed with the send still pending")
+        };
+        let visible_text = |messages: &[ClaudeMessage]| -> Vec<String> {
+            messages
+                .iter()
+                .filter_map(|message| {
+                    message.content.as_ref()?[0]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect()
+        };
+        let initial = visible_text(&messages);
+        assert_eq!(initial.last().map(String::as_str), Some(answer));
+        assert!(!initial.iter().any(|text| text == recommendation));
+
+        let mut refresh = |messages: &mut Vec<ClaudeMessage>| {
+            let SessionSnapshotLoad::Replace {
+                replace_from,
+                messages: suffix,
+                cursor: next,
+                ..
+            } = load_session_snapshot(&path_text, Some(&cursor)).unwrap()
+            else {
+                panic!("expected an incremental active-turn refresh")
+            };
+            messages.truncate(replace_from);
+            messages.extend(suffix);
+            cursor = next;
+            assert_snapshot_matches_fresh(messages, &path);
+        };
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"agent_message","delivery":"async","phase":"final_answer","message":recommendation}}),
+            ],
+        );
+        refresh(&mut messages);
+        let mut expected = initial;
+        expected.push(recommendation.into());
+        assert_eq!(visible_text(&messages), expected);
+        let delivered = messages.last().unwrap();
+        assert_eq!(delivered.message_type, "assistant");
+        assert_eq!(delivered.timestamp, timestamp);
+        assert_eq!(delivered.model.as_deref(), Some("gpt-test"));
+        assert_eq!(delivered.data.as_ref().unwrap()["providerTurnId"], "turn-2");
+
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"send-1","output":"{\"accepted\":true}"}}),
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":34,"output_tokens":12}}}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":update}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":update}]}}),
+            ],
+        );
+        refresh(&mut messages);
+        expected.push(update.into());
+        assert_eq!(visible_text(&messages), expected);
+        let send = messages
+            .iter()
+            .find(|message| {
+                message.content.as_ref().is_some_and(|blocks| {
+                    blocks[0]["id"] == "send-1" && blocks[1]["tool_use_id"] == "send-1"
+                })
+            })
+            .unwrap();
+        assert_eq!(send.usage.as_ref().unwrap().output_tokens, Some(7));
+    }
+
+    #[test]
+    fn async_agent_delivery_requires_native_text_and_keeps_distinct_deliveries() {
+        let tmp = TempDir::new().unwrap();
+        let lines = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"two"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"send_message_to_user_async","call_id":"attempt","arguments":"{\"message\":\"not delivered\"}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"attempt","output":"{\"accepted\":true}"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"ordinary echo"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","delivery":"other","message":"unknown delivery"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","delivery":"async","message":{"text":"malformed"}}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","delivery":"async","message":"  \n"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","delivery":"async","message":"Again"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","delivery":"async","message":"Again","turn_id":"one"}}),
+        ];
+        let path = write_rollout_lines(tmp.path(), "async-deliveries.jsonl", &lines);
+        let messages = parse_rollout_file(&path).unwrap();
+        let text: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .as_ref()
+                    .is_some_and(|content| content[0]["text"].is_string())
+            })
+            .collect();
+        assert_eq!(text.len(), 2);
+        assert!(text
+            .iter()
+            .all(|m| m.content.as_ref().unwrap()[0]["text"] == "Again"));
+        assert_ne!(text[0].uuid, text[1].uuid);
+        assert!(text[0]
+            .data
+            .as_ref()
+            .and_then(|d| d.get("providerTurnId"))
+            .is_none());
+        assert_eq!(text[1].data.as_ref().unwrap()["providerTurnId"], "one");
     }
 
     #[test]
@@ -13731,9 +13917,7 @@ mod tests {
 
     #[test]
     fn convert_agent_message_event_not_handled() {
-        // agent_message events are skipped in load_messages() to avoid
-        // duplicating response_item messages. convert_codex_event should
-        // return None for them.
+        // Ordinary notifications echo a response_item. Async delivery is projected at its source line.
         let mut counter = 0u64;
         let msg = convert_codex_event(
             &json!({
