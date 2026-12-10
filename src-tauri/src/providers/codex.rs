@@ -73,7 +73,7 @@ const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
 const ASYNC_DELIVERY_SUBTYPE: &str = "async_delivery";
 pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
-const SNAPSHOT_CURSOR_VERSION: u32 = 27;
+const SNAPSHOT_CURSOR_VERSION: u32 = 28;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -4003,6 +4003,7 @@ fn parse_rollout_slice_capturing(
         CodexAuthorshipTracker::from_detached_active_lanes(&checkpoint.detached_active_lanes);
     let mut question_calls = HashMap::new();
     let mut tool_image_producers = CodexToolImageProducerTracker::default();
+    let mut unpaired_async_delivery: Option<(usize, bool)> = None;
     let mut pending_compacted_notification = false;
     let mut pending_fork_rollback: Option<PendingForkRollback> = None;
     let mut pending_fork_branch: Option<PendingForkBranch> = None;
@@ -4406,9 +4407,16 @@ fn parse_rollout_slice_capturing(
                         }
                         continue;
                     }
-                    if event_type == "agent_message" {
+                    let agent_message = match event_type {
+                        "agent_message" => Some(payload),
+                        "item_completed" => payload
+                            .get("item")
+                            .filter(|item| item["type"] == "AgentMessage"),
+                        _ => None,
+                    };
+                    if let Some(delivery) = agent_message {
                         if let Some(mut message) = convert_codex_async_delivery(
-                            payload,
+                            delivery,
                             &state,
                             line_timestamp,
                             source_line,
@@ -4418,6 +4426,37 @@ fn parse_rollout_slice_capturing(
                                 sole_unambiguous_turn(&active_turn_order, &overlap_ambiguous_turns)
                             });
                             merge_codex_message_provenance(&mut message, owner, None);
+                            if messages.last().is_some_and(|previous| {
+                                previous.data == message.data
+                                    && repeats_async_question(delivery, &message, previous)
+                            }) {
+                                continue;
+                            }
+
+                            let completed_item = event_type == "item_completed";
+                            // The two native encodings of one delivery retain its timestamp. Pair
+                            // only opposite encodings once, so repeated identical sends survive.
+                            if let Some((index, _)) =
+                                unpaired_async_delivery.take().filter(|&(index, was_item)| {
+                                    let previous = &messages[index];
+                                    index + 1 == messages.len()
+                                        && completed_item != was_item
+                                        && !message.timestamp.is_empty()
+                                        && previous.timestamp == message.timestamp
+                                        && previous.content == message.content
+                                        && previous.data == message.data
+                                        && (owner.is_some() || active_turn_order.is_empty())
+                                })
+                            {
+                                if explicit.is_some() {
+                                    inferred_provider_turn_messages.remove(&index);
+                                }
+                                if capture_source_spans {
+                                    source_spans[index].1 = source_line;
+                                }
+                                continue;
+                            }
+                            unpaired_async_delivery = Some((messages.len(), completed_item));
                             if explicit.is_none() && owner.is_some() {
                                 inferred_provider_turn_messages.insert(messages.len());
                             }
@@ -7366,6 +7405,38 @@ fn convert_codex_file_change_event(
     Some(message)
 }
 
+fn repeats_async_question(
+    delivery: &Value,
+    message: &ClaudeMessage,
+    previous: &ClaudeMessage,
+) -> bool {
+    let Some(questions) = delivery["questions"].as_array().filter(|q| !q.is_empty()) else {
+        return false;
+    };
+    if !previous.tool_use.as_ref().is_some_and(|tool| {
+        tool["name"] == "request_user_input_async"
+            && tool["input"]["questions"].as_array() == Some(questions)
+    }) {
+        return false;
+    }
+    let prompts: Option<Vec<_>> = questions
+        .iter()
+        .map(|question| {
+            let mut prompt = question["title"].as_str()?.to_owned();
+            if let Some(options) = question.get("options") {
+                for option in options.as_array()? {
+                    prompt.push_str("\n- ");
+                    prompt.push_str(option.as_str()?);
+                }
+            }
+            Some(prompt)
+        })
+        .collect();
+    prompts.is_some_and(|prompts| {
+        message.content == Some(serde_json::json!([{"type":"text","text":prompts.join("\n\n")}]))
+    })
+}
+
 fn convert_codex_async_delivery(
     payload: &Value,
     state: &CodexParserState,
@@ -7375,10 +7446,25 @@ fn convert_codex_async_delivery(
     if payload.get("delivery")?.as_str()? != "async" {
         return None;
     }
-    let text = payload
-        .get("message")?
-        .as_str()
-        .filter(|text| !text.trim().is_empty())?;
+    let texts = match payload["type"].as_str()? {
+        "agent_message" => vec![payload["message"].as_str()?],
+        "AgentMessage" => payload["content"]
+            .as_array()?
+            .iter()
+            .map(|block| match block["type"].as_str() {
+                Some("Text") => block["text"].as_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    if texts.iter().all(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let content = texts
+        .into_iter()
+        .map(|text| serde_json::json!({"type":"text","text":text}))
+        .collect();
     // Source-line identity preserves the fallback IDs of subsequent response items.
     let mut message = build_codex_message(
         format!("codex-async-{source_line}"),
@@ -7386,7 +7472,7 @@ fn convert_codex_async_delivery(
         timestamp,
         "assistant",
         Some("assistant"),
-        Some(serde_json::json!([{"type": "text", "text": text}])),
+        Some(Value::Array(content)),
         state.current_inference.model.clone(),
     );
     message.subtype = Some(ASYNC_DELIVERY_SUBTYPE.to_string());
@@ -9930,7 +10016,7 @@ mod tests {
         append_rollout_lines(
             &path,
             &[
-                json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"agent_message","delivery":"async","phase":"final_answer","message":recommendation}}),
+                json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-2","item":{"type":"AgentMessage","id":"item-44","phase":"final_answer","delivery":"async","content":[{"type":"Text","text":recommendation}]}}}),
             ],
         );
         refresh(&mut messages);
@@ -9942,6 +10028,15 @@ mod tests {
         assert_eq!(delivered.timestamp, timestamp);
         assert_eq!(delivered.model.as_deref(), Some("gpt-test"));
         assert_eq!(delivered.data.as_ref().unwrap()["providerTurnId"], "turn-2");
+
+        append_rollout_lines(
+            &path,
+            &[
+                json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"agent_message","delivery":"async","phase":"final_answer","message":recommendation}}),
+            ],
+        );
+        refresh(&mut messages);
+        assert_eq!(visible_text(&messages), expected);
 
         append_rollout_lines(
             &path,
@@ -9964,6 +10059,74 @@ mod tests {
             })
             .unwrap();
         assert_eq!(send.usage.as_ref().unwrap().output_tokens, Some(7));
+    }
+
+    #[test]
+    fn async_agent_delivery_pairs_native_carriers_without_collapsing_distinct_items() {
+        let tmp = TempDir::new().unwrap();
+        let timestamp = "2026-12-10T05:30:00.703Z";
+        let flat = json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"agent_message","delivery":"async","message":"Again"}});
+        let completed = |id: &str, content: Value| json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","turn_id":"one","item":{"type":"AgentMessage","id":id,"phase":"final_answer","delivery":"async","content":content}}});
+        let text = json!([{"type":"Text","text":"Again"}]);
+        let questions = json!([{"title":"Which receiver?"},{"title":"Which format?","options":["JSON","Text"]}]);
+        let mut question = completed(
+            "question",
+            json!([{"type":"Text","text":"Which receiver?\n\nWhich format?\n- JSON\n- Text"}]),
+        );
+        question["payload"]["item"]["questions"] = questions;
+        let mut extra_prose = question.clone();
+        extra_prose["payload"]["item"]["content"][0]["text"] =
+            json!("Choose a format after the receiver replies.");
+        let mut ordinary = completed("ordinary", text.clone());
+        ordinary["payload"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery");
+        let mut different_time = completed("another-instant", text.clone());
+        different_time["timestamp"] = json!("2026-12-10T05:30:00.704Z");
+        let lines = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}),
+            async_question_call(),
+            question,
+            ordinary,
+            completed("invalid", json!([{"type":"Text","text":42}])),
+            completed("not-text", json!([{"type":"Image","text":"unrelated"}])),
+            completed("blank", json!([{"type":"Text","text":" \n"}])),
+            flat.clone(),
+            completed("first", text.clone()),
+            completed("second", text),
+            flat.clone(),
+            flat,
+            different_time,
+            completed(
+                "blocks",
+                json!([{"type":"Text","text":"  first\n"},{"type":"Text","text":"second  "}]),
+            ),
+            async_question_call(),
+            extra_prose,
+        ];
+        let path = write_rollout_lines(tmp.path(), "async-mixed.jsonl", &lines);
+        let messages = parse_rollout_file(&path).unwrap();
+        let deliveries: Vec<_> = messages
+            .iter()
+            .filter(|m| m.subtype.as_deref() == Some(ASYNC_DELIVERY_SUBTYPE))
+            .collect();
+        assert_eq!(deliveries.len(), 6);
+        for m in &deliveries[..4] {
+            assert_eq!(m.content.as_ref().unwrap()[0]["text"], "Again");
+        }
+        assert_eq!(
+            deliveries[4].content,
+            Some(json!([{"type":"text","text":"  first\n"},{"type":"text","text":"second  "}]))
+        );
+        assert_eq!(
+            deliveries[5].content.as_ref().unwrap()[0]["text"],
+            "Choose a format after the receiver replies."
+        );
+        assert!(messages.iter().any(|m| m
+            .tool_use
+            .as_ref()
+            .is_some_and(|tool| tool["name"] == "request_user_input_async")));
     }
 
     #[test]
