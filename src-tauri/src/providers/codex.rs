@@ -73,7 +73,7 @@ const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
 const ASYNC_DELIVERY_SUBTYPE: &str = "async_delivery";
 pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
-const SNAPSHOT_CURSOR_VERSION: u32 = 28;
+const SNAPSHOT_CURSOR_VERSION: u32 = 29;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -4524,7 +4524,7 @@ fn parse_rollout_slice_capturing(
                         }
                     }
 
-                    if event_type == "item_completed" {
+                    if matches!(event_type, "item_completed" | "patch_apply_end") {
                         if let Some(turn_id) = non_empty_string(payload.get("turn_id")) {
                             if active_turn_order.iter().any(|active| active == turn_id) {
                                 if let Some(message) = convert_codex_file_change_event(
@@ -7351,18 +7351,8 @@ fn native_file_change_path(path: &str) -> bool {
         || matches!(bytes, [drive, b':', b'/' | b'\\', _, ..] if drive.is_ascii_alphabetic())
 }
 
-fn convert_codex_file_change_event(
-    payload: &Value,
-    session_id: &str,
-    timestamp: &str,
-    turn_id: &str,
-) -> Option<ClaudeMessage> {
-    let item = payload.get("item")?;
-    if item.get("type")?.as_str()? != "FileChange" || item.get("status")?.as_str()? != "completed" {
-        return None;
-    }
-    let item_id = non_empty_string(item.get("id")).filter(|id| id.len() <= 256)?;
-    let changes = item.get("changes")?.as_object()?;
+fn native_file_change_paths(changes: &Value) -> Option<Vec<Value>> {
+    let changes = changes.as_object()?;
     if changes.is_empty() || changes.len() > 4096 {
         return None;
     }
@@ -7374,7 +7364,7 @@ fn convert_codex_file_change_event(
         let kind = change.get("type")?.as_str()?;
         let mut entry = serde_json::json!({ "path": path, "kind": kind });
         match kind {
-            "add" | "delete" => {}
+            "add" | "delete" if change["move_path"].is_null() => {}
             "update" => match change.get("move_path") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(destination)) if native_file_change_path(destination) => {
@@ -7386,6 +7376,41 @@ fn convert_codex_file_change_event(
         }
         projected.push(entry);
     }
+    Some(projected)
+}
+
+fn convert_codex_file_change_event(
+    payload: &Value,
+    session_id: &str,
+    timestamp: &str,
+    turn_id: &str,
+) -> Option<ClaudeMessage> {
+    let (record, id, succeeded) = match payload.get("type")?.as_str()? {
+        "item_completed" => {
+            let item = payload.get("item")?;
+            if item.get("type")?.as_str()? != "FileChange" {
+                return None;
+            }
+            (item, item.get("id"), true)
+        }
+        "patch_apply_end" => (
+            payload,
+            payload.get("call_id"),
+            payload["success"].as_bool() == Some(true),
+        ),
+        _ => return None,
+    };
+    if turn_id.trim().is_empty() {
+        return None;
+    }
+    let item_id = id?
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && id.len() <= 256)?;
+    let paths = if succeeded && record["status"].as_str() == Some("completed") {
+        record.get("changes").and_then(native_file_change_paths)
+    } else {
+        None
+    };
     // Keep metadata out of the conversational counter and the stable record-ID space.
     let mut message = build_codex_message(
         format!("codex-file-change-{turn_id}-{item_id}"),
@@ -7396,12 +7421,15 @@ fn convert_codex_file_change_event(
         None,
         None,
     );
-    message.data = Some(serde_json::json!({
-        "type": "codex_file_change",
-        "providerTurnId": turn_id,
-        "itemId": item_id,
-        "changes": projected,
-    }));
+    let mut data = serde_json::json!({ "providerTurnId": turn_id, "itemId": item_id });
+    if let Some(paths) = paths {
+        data["type"] = Value::from("codex_file_change");
+        data["changes"] = Value::Array(paths);
+    } else {
+        // A second terminal record can contradict an earlier success for this exact call.
+        data["type"] = Value::from("codex_file_change_unconfirmed");
+    }
+    message.data = Some(data);
     Some(message)
 }
 
@@ -13952,6 +13980,161 @@ mod tests {
             })
         );
         assert_eq!(messages.last().unwrap().uuid, "codex-event-2");
+    }
+
+    #[test]
+    fn legacy_patch_receipts_require_completed_success_and_an_active_named_owner() {
+        let temp = TempDir::new().unwrap();
+        let receipt = json!({"type":"event_msg","payload":{
+            "type":"patch_apply_end","turn_id":"owner","call_id":"exec-patch",
+            "success":true,"status":"completed","stdout":"private output","stderr":"",
+            "changes":{
+                "/repo/added":{"type":"add","content":"private text"},
+                "/repo/deleted":{"type":"delete","content":"old text"},
+                "/repo/before":{"type":"update","move_path":"/repo/after","unified_diff":"private diff"}
+            }
+        }});
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":"session"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"owner"}}),
+        ];
+        let mut unconfirmed = Vec::new();
+        for (field, invalid) in [
+            ("type", json!("patch_apply_begin")),
+            ("turn_id", json!("other")),
+            ("turn_id", Value::Null),
+            ("call_id", json!("   ")),
+            ("call_id", Value::Null),
+            ("success", json!(false)),
+            ("success", json!("true")),
+            ("success", Value::Null),
+            ("status", json!("failed")),
+            ("status", Value::Null),
+            ("changes", Value::Null),
+            ("changes", json!({})),
+            (
+                "changes",
+                json!({"/ok":{"type":"update"},"relative":{"type":"add"}}),
+            ),
+            (
+                "changes",
+                json!({"/before":{"type":"update","move_path":"relative"}}),
+            ),
+            ("changes", json!({"/file":{"type":"unknown"}})),
+            (
+                "changes",
+                json!({"/file":{"type":"add","move_path":"relative"}}),
+            ),
+            (
+                "changes",
+                json!({"/file":{"type":"delete","move_path":"/other"}}),
+            ),
+        ] {
+            let mut row = receipt.clone();
+            let item_id = format!("invalid-{}", rows.len());
+            row["payload"]["call_id"] = json!(item_id);
+            if matches!(field, "success" | "status" | "changes") {
+                unconfirmed.push(json!({"type":"codex_file_change_unconfirmed","providerTurnId":"owner","itemId":item_id}));
+            }
+            if invalid.is_null() {
+                row["payload"].as_object_mut().unwrap().remove(field);
+            } else {
+                row["payload"][field] = invalid;
+            }
+            rows.push(row);
+        }
+        rows.push(receipt.clone());
+        rows.push(json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"owner"}}));
+        rows.push(receipt);
+        let path = write_rollout_lines(temp.path(), "rollout-legacy-patch.jsonl", &rows);
+        let messages = parse_rollout_file(&path).unwrap();
+        let rejected: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m.data.as_ref())
+            .filter(|d| d["type"] == "codex_file_change_unconfirmed")
+            .collect();
+        assert_eq!(rejected, unconfirmed.iter().collect::<Vec<_>>());
+        let events: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m.data.as_ref())
+            .filter(|data| data["type"] == "codex_file_change")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            &json!({
+                "type":"codex_file_change","providerTurnId":"owner","itemId":"exec-patch","changes":[
+                    {"path":"/repo/added","kind":"add"},
+                    {"path":"/repo/before","kind":"update","movePath":"/repo/after"},
+                    {"path":"/repo/deleted","kind":"delete"}
+                ]
+            })
+        );
+        assert_eq!(messages.last().unwrap().uuid, "codex-event-2");
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_patch_receipts_restore_file_sets_on_fresh_and_incremental_loads() {
+        let temp = TempDir::new().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let _guard = EnvVarGuard::set("CODEX_HOME", temp.path());
+        let path = write_snapshot_fixture(&sessions, "legacy-patch");
+        let files = [
+            "/viewer/src-tauri/src/providers/codex.rs",
+            "/viewer/CLAUDE.md",
+            "/ccmsg/docs/providers/codex-support.md",
+            "/ccmsg/docs/investigations/troubleshooting-journal.md",
+            "/temp/saved-live.cjs",
+        ];
+        let append_receipts = |owner: &str, paths: &[&str]| {
+            let mut rows =
+                vec![json!({"type":"event_msg","payload":{"type":"task_started","turn_id":owner}})];
+            for (i, path) in paths.iter().enumerate() {
+                rows.push(json!({"type":"event_msg","payload":{
+                    "type":"patch_apply_end","turn_id":owner,"call_id":format!("patch-{i}"),
+                    "success":true,"status":"completed","changes":{(*path):{"type":"update","move_path":null}}
+                }}));
+            }
+            rows.push(
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":owner}}),
+            );
+            append_rollout_lines(&path, &rows);
+        };
+        let expect_files = |messages: &[ClaudeMessage], owner: &str, expected: &[&str]| {
+            let actual: Vec<_> = messages
+                .iter()
+                .filter_map(|m| m.data.as_ref())
+                .filter(|d| d["type"] == "codex_file_change" && d["providerTurnId"] == owner)
+                .map(|d| d["changes"][0]["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+        };
+        append_receipts("turn-3", &files[..4]);
+        let SessionSnapshotLoad::Full {
+            mut messages,
+            cursor: Some(cursor),
+            ..
+        } = load_session_snapshot(&path.to_string_lossy(), None).unwrap()
+        else {
+            panic!("expected a full snapshot with a cursor")
+        };
+        expect_files(&messages, "turn-3", &files[..4]);
+        append_receipts("turn-7", &files);
+        let SessionSnapshotLoad::Replace {
+            replace_from,
+            messages: suffix,
+            ..
+        } = load_session_snapshot(&path.to_string_lossy(), Some(&cursor)).unwrap()
+        else {
+            panic!("expected incremental replay")
+        };
+        messages.truncate(replace_from);
+        messages.extend(suffix);
+        expect_files(&messages, "turn-3", &files[..4]);
+        expect_files(&messages, "turn-7", &files);
+        assert_snapshot_matches_fresh(&messages, &path);
     }
 
     #[test]
