@@ -12,6 +12,8 @@ The enhanced prompts will follow the language of the original prompt (e.g., Kore
 
 ## Principal
 
+**Offline backup carrier coverage:** `claude-backup-carrier-coverage-v1` adds a Claude-only `--include-coverage` flag to `--list-backup-sessions`. Its schema-v1 JSON envelope carries ordinary sessions and payload-relative omitted carriers with reasons. Only positive native evidence certifies a nested sidechain-only carrier or a top-level local-command-only carrier. Other omissions remain unresolved. The default command still emits the session array. Offline Copilot covers both current and legacy empty-window carriers, including flat JSON, and ccmsg certifies zero-request exclusions with its verified-backup decoder. See the [ccmsg backup roadmap](../../My%20Tools/My%20Commit%20Message%20Generator/docs/workflows/session-backup-roadmap.md#persistent-backup-session-indexes-implemented).
+
 Use pnpm Package Manager.
 
 `gemini`/`codex` CLIs are **opt-in adversarial reviewers only** — invoke them

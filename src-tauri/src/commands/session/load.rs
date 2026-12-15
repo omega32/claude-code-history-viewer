@@ -850,6 +850,65 @@ pub(crate) fn load_offline_session_metadata(
     Some((session, project_path))
 }
 
+/// Positive evidence for the two Claude backup carriers that have no ordinary
+/// listing row. Unrecognized records and read/parse failures stay unresolved.
+pub(crate) fn offline_backup_exclusion(path: &Path, sidechain: bool) -> Option<&'static str> {
+    let file = fs::File::open(path).ok()?;
+    let mut saw_conversation_or_command = false;
+    for line in BufReader::new(file).lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: serde_json::Value = serde_json::from_str(&line).ok()?;
+        let kind = record.get("type")?.as_str()?;
+        if sidechain {
+            if record
+                .get("isSidechain")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+                || !matches!(kind, "user" | "assistant" | "attachment")
+            {
+                return None;
+            }
+            saw_conversation_or_command |= matches!(kind, "user" | "assistant");
+            continue;
+        }
+        match kind {
+            "mode"
+            | "permission-mode"
+            | "bridge-session"
+            | "file-history-snapshot"
+            | "last-prompt" => {}
+            "user" => {
+                let message = record.get("message")?;
+                let role = message.get("role").and_then(serde_json::Value::as_str);
+                let content = message.get("content");
+                if local_command_subtype(kind, role, content) == Some("local_command") {
+                    saw_conversation_or_command = true;
+                    continue;
+                }
+                let caveat = role == Some("user")
+                    && record.get("isMeta").and_then(serde_json::Value::as_bool) == Some(true)
+                    && content
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|text| text.trim().strip_prefix("<local-command-caveat>"))
+                        .and_then(|text| text.strip_suffix("</local-command-caveat>"))
+                        .is_some_and(|text| !text.contains("</local-command-caveat>"));
+                if !caveat {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    saw_conversation_or_command.then_some(if sidechain {
+        "claude-sidechain-only"
+    } else {
+        "claude-local-commands-only"
+    })
+}
+
 /// Non-conversational record types that should never become normalized messages.
 ///
 /// The shared visibility checks also use this list for the GUI, pagination,

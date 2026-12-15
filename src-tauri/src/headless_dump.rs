@@ -229,6 +229,7 @@ pub fn run_capabilities(args: &[String]) -> i32 {
             "capabilities",
         ],
         features: vec![
+            "claude-backup-carrier-coverage-v1",
             "image-artifacts-v1",
             "codex-final-response-v1",
             "codex-session-subagents-v1",
@@ -275,9 +276,10 @@ Normalize one immutable session carrier confined beneath an explicit verified\n\
 backup payload. Hermes requires --backup-session-id. This command never discovers\n\
 or consults current provider roots.";
 
-const BACKUP_LIST_USAGE: &str = "Usage: --list-backup-sessions <data-root> --provider <claude|codex|copilot|hermes> [--format json] [--output <file>]\n\n\
+const BACKUP_LIST_USAGE: &str = "Usage: --list-backup-sessions <data-root> --provider <claude|codex|copilot|hermes> [--include-coverage] [--format json] [--output <file>]\n\n\
 List sessions only from one explicit verified backup payload. The payload uses\n\
-ccmsg's provider-neutral logical layout; no live provider root or index is read.";
+ccmsg's provider-neutral logical layout; no live provider root or index is read.\n\
+For Claude, --include-coverage emits schema_version, sessions and omissions.";
 
 const CODEX_AUTHORSHIP_AUDIT_USAGE: &str = "Usage: --audit-codex-authorship <absolute-rollout-path> --app-server-response <absolute-json-path> [--format json] [--output <file>]\n\n\
 Compare the normalized Codex authorship projection with a separately captured\n\
@@ -789,21 +791,51 @@ fn is_json_or_jsonl(path: &Path) -> bool {
         .is_some_and(|extension| extension == "json" || extension == "jsonl")
 }
 
-// Provider-owned carrier names are deliberately case-sensitive: accepting a
-// differently cased suffix would admit files the provider never writes.
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+#[derive(serde::Serialize)]
+struct BackupCarrierOmission {
+    path: String,
+    reason: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct BackupInventory {
+    schema_version: u32,
+    sessions: Vec<SessionWithProjectPath>,
+    omissions: Vec<BackupCarrierOmission>,
+}
+
+#[cfg(test)]
 fn list_backup_sessions(
     provider: &str,
     root: &Path,
 ) -> Result<Vec<SessionWithProjectPath>, String> {
+    Ok(list_backup_inventory(provider, root, false)?.sessions)
+}
+
+// Provider-owned carrier names are deliberately case-sensitive: accepting a
+// differently cased suffix would admit files the provider never writes.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn list_backup_inventory(
+    provider: &str,
+    root: &Path,
+    include_coverage: bool,
+) -> Result<BackupInventory, String> {
+    if include_coverage && provider != "claude" {
+        return Err("--include-coverage requires the Claude backup provider".to_string());
+    }
     if provider == "hermes" {
         inspect_path_without_aliases(root)?;
-        return list_hermes_backup_sessions(root);
+        return Ok(BackupInventory {
+            schema_version: 1,
+            sessions: list_hermes_backup_sessions(root)?,
+            omissions: Vec::new(),
+        });
     }
     if !matches!(provider, "claude" | "codex" | "copilot") {
         return Err(format!("Unsupported backup provider: {provider}"));
     }
     let mut sessions = Vec::new();
+    let mut omissions = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).min_depth(1) {
         let entry = entry.map_err(|error| format!("Cannot walk backup payload: {error}"))?;
         if entry.file_type().is_symlink() {
@@ -827,6 +859,17 @@ fn list_backup_sessions(
                     crate::commands::session::load_offline_session_metadata(entry.path())
                 {
                     sessions.push(offline_session(session, project_path, false));
+                } else if include_coverage {
+                    let subagent = matches!(parts.as_slice(), [_, _, "subagents", name] if name.starts_with("agent-"));
+                    let reason = if subagent || parts.len() == 2 {
+                        crate::commands::session::offline_backup_exclusion(entry.path(), subagent)
+                    } else {
+                        None
+                    };
+                    omissions.push(BackupCarrierOmission {
+                        path: logical,
+                        reason: reason.unwrap_or("unresolved"),
+                    });
                 }
             }
             "codex"
@@ -856,7 +899,7 @@ fn list_backup_sessions(
                 }
             }
             "copilot"
-                if parts.len() >= 6 && parts[0] == "vscode" && is_json_or_jsonl(entry.path()) =>
+                if parts.len() >= 5 && parts[0] == "vscode" && is_json_or_jsonl(entry.path()) =>
             {
                 let flavor = parts[1];
                 let (project_name, project_path) = if parts[2] == "workspaces"
@@ -908,7 +951,12 @@ fn list_backup_sessions(
             .last_message_time
             .cmp(&left.session.last_message_time)
     });
-    Ok(sessions)
+    omissions.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(BackupInventory {
+        schema_version: 1,
+        sessions,
+        omissions,
+    })
 }
 
 /// List only carriers beneath one explicit ccmsg backup payload. No provider
@@ -919,15 +967,17 @@ pub fn run_list_backup_sessions(args: &[String]) -> i32 {
         return 2;
     };
     let provider = extract_flag_value(args, "--provider").unwrap_or_else(|| "claude".to_string());
+    let include_coverage = args.iter().any(|arg| arg == "--include-coverage");
     let result = (|| {
         if provider == "hermes" {
             inspect_path_without_aliases(Path::new(&raw_root))?;
         }
         let root = canonical_backup_root(&raw_root)?;
-        list_backup_sessions(&provider, &root)
+        list_backup_inventory(&provider, &root, include_coverage)
     })();
     match result {
-        Ok(sessions) => emit_json(args, &sessions),
+        Ok(inventory) if include_coverage => emit_json(args, &inventory),
+        Ok(inventory) => emit_json(args, &inventory.sessions),
         Err(error) => {
             eprintln!("{error}");
             1
@@ -2541,6 +2591,7 @@ mod tests {
         assert_eq!(value["api_version"], HEADLESS_API_VERSION);
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         let expected_features = vec![
+            "claude-backup-carrier-coverage-v1",
             "image-artifacts-v1",
             "codex-final-response-v1",
             "codex-session-subagents-v1",
@@ -3178,6 +3229,132 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("Unsupported backup provider"));
+    }
+
+    #[test]
+    fn offline_backup_coverage_distinguishes_claude_supporting_and_unresolved_carriers() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("payload");
+        let project = root.join("project");
+        let children = project.join("parent/subagents");
+        std::fs::create_dir_all(&children).unwrap();
+        let user = |id: &str, content: &str, sidechain: bool| {
+            json!({"type":"user","sessionId":id,"isSidechain":sidechain,"message":{"role":"user","content":content}}).to_string()
+        };
+        std::fs::write(
+            project.join("parent.jsonl"),
+            user("parent", "ordinary prompt", false),
+        )
+        .unwrap();
+        std::fs::write(
+            children.join("agent-one.jsonl"),
+            user("parent", "child prompt", true),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("bridge.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type":"bridge-session"}),
+                user(
+                    "bridge",
+                    "<command-name>/remote-control</command-name>",
+                    false
+                ),
+                user(
+                    "bridge",
+                    "<local-command-stdout>Connected</local-command-stdout>",
+                    false
+                )
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("ambiguous.jsonl"),
+            r#"{"type":"something-new"}"#,
+        )
+        .unwrap();
+        let output = tmp.path().join("coverage.json");
+        assert_eq!(
+            run_list_backup_sessions(&[
+                "--list-backup-sessions".into(),
+                root.to_string_lossy().into_owned(),
+                "--provider".into(),
+                "claude".into(),
+                "--include-coverage".into(),
+                "--output".into(),
+                output.to_string_lossy().into_owned(),
+            ]),
+            0
+        );
+        let result: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(result["schema_version"], 1);
+        assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
+        let omissions = result["omissions"].as_array().unwrap();
+        for (path, reason) in [
+            (
+                "project/parent/subagents/agent-one.jsonl",
+                "claude-sidechain-only",
+            ),
+            ("project/bridge.jsonl", "claude-local-commands-only"),
+            ("project/ambiguous.jsonl", "unresolved"),
+        ] {
+            assert!(omissions.contains(&json!({"path":path,"reason":reason})));
+        }
+    }
+
+    #[test]
+    fn offline_backup_coverage_lists_copilot_empty_window_and_legacy_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("payload");
+        let global = root.join("vscode/code/global");
+        for (surface, id, log) in [
+            ("emptyWindowChatSessions", "empty-window", true),
+            ("legacy-no-workspace", "legacy", false),
+        ] {
+            let folder = global.join(surface);
+            std::fs::create_dir_all(&folder).unwrap();
+            let state = json!({"sessionId":id,"creationDate":1779490058917u64,"requests":[{"message":{"text":"saved prompt"},"response":[]}]});
+            let file = if log {
+                folder.join(format!("{id}.jsonl"))
+            } else {
+                folder.join(format!("{id}.json"))
+            };
+            std::fs::write(
+                &file,
+                if log {
+                    json!({"kind":0,"v":state}).to_string()
+                } else {
+                    state.to_string()
+                },
+            )
+            .unwrap();
+        }
+        let output = tmp.path().join("coverage.json");
+        assert_eq!(
+            run_list_backup_sessions(&[
+                "--list-backup-sessions".into(),
+                root.to_string_lossy().into_owned(),
+                "--provider".into(),
+                "copilot".into(),
+                "--output".into(),
+                output.to_string_lossy().into_owned(),
+            ]),
+            0
+        );
+        let result: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        let sessions = result.as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions
+            .iter()
+            .all(|row| row["project_path"] == "backup://copilot/code/empty-window"));
+        for relative in [
+            "vscode/code/global/emptyWindowChatSessions/empty-window.jsonl",
+            "vscode/code/global/legacy-no-workspace/legacy.json",
+        ] {
+            let messages = vscode::load_offline_messages(&root.join(relative)).unwrap();
+            assert_eq!(messages.len(), 1);
+        }
     }
 
     #[test]

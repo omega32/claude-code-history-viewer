@@ -582,7 +582,9 @@ pub(crate) fn load_offline_session_metadata(
     session_path: &Path,
     project_name: &str,
 ) -> Option<ClaudeSession> {
-    let info = probe_session_metadata(session_path)?;
+    let raw = fs::read_to_string(session_path).ok()?;
+    let state = offline_session_state(session_path, &raw).ok()?;
+    let info = session_metadata_from_state(&raw, &state);
     if info.message_count == 0 {
         return None;
     }
@@ -989,7 +991,30 @@ pub(crate) fn load_offline_messages(path: &Path) -> Result<Vec<ClaudeMessage>, S
     if !supported || !path.is_file() {
         return Err("Offline Copilot VS Code session is not a JSON/JSONL carrier".to_string());
     }
-    load_messages_from_path(path)
+    let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    Ok(messages_from_state(&offline_session_state(path, &raw)?))
+}
+
+fn offline_session_state(path: &Path, raw: &str) -> Result<Value, String> {
+    // Legacy empty-window carriers can be flat JSON. Preserve the patch-log
+    // fallback for backups whose .json suffix was used for an operation log.
+    if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        if let Ok(state) = serde_json::from_str::<Value>(raw) {
+            if state
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+                && state.get("requests").is_some_and(Value::is_array)
+            {
+                return Ok(state);
+            }
+        }
+    }
+    replay_session(raw)
 }
 
 fn load_messages_from_path(path: &Path) -> Result<Vec<ClaudeMessage>, String> {
@@ -2387,7 +2412,10 @@ fn answer_text(value: &Value) -> Option<String> {
 fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
     let raw = fs::read_to_string(session_path).ok()?;
     let state = replay_session(&raw).ok()?;
+    Some(session_metadata_from_state(&raw, &state))
+}
 
+fn session_metadata_from_state(raw: &str, state: &Value) -> SessionMetadata {
     let session_id = state
         .get("sessionId")
         .and_then(Value::as_str)
@@ -2459,9 +2487,9 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
     }
 
     let current_title = custom_title.as_deref().or(summary.as_deref());
-    let title_history = vscode_title_history(&raw, summary.as_deref(), current_title);
+    let title_history = vscode_title_history(raw, summary.as_deref(), current_title);
 
-    Some(SessionMetadata {
+    SessionMetadata {
         session_id,
         message_count,
         first_message_ms: creation_ms,
@@ -2470,7 +2498,7 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
         summary,
         custom_title,
         title_history,
-    })
+    }
 }
 
 /// Recover effective title transitions from VS Code's append-only patch log.
