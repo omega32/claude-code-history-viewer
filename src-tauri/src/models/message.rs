@@ -107,6 +107,8 @@ pub struct RawLogEntry {
     pub prompt_id: Option<serde_json::Value>,
     #[serde(rename = "promptSource", skip_serializing_if = "Option::is_none")]
     pub prompt_source: Option<serde_json::Value>,
+    #[serde(rename = "textAuthors", skip_serializing_if = "Option::is_none")]
+    pub text_authors: Option<serde_json::Value>,
     #[serde(rename = "parentUuid")]
     pub parent_uuid: Option<String>,
     #[serde(rename = "sessionId")]

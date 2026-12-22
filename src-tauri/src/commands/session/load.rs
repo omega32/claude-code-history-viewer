@@ -1968,6 +1968,7 @@ fn parse_line_to_message(
             None,
             None,
             false,
+            false,
         ),
         tool_use_id: log_entry.tool_use_id,
         parent_tool_use_id: log_entry.parent_tool_use_id,
@@ -2367,6 +2368,22 @@ fn parse_line_simd(
         authored_user.then(|| RecordRef::session("claude-message", native_uuid))
     });
 
+    let certified_user = record_ref.is_some() && !log_entry.is_sidechain.unwrap_or(false);
+    let browser_instruction = certified_user
+        && matches!(
+            log_entry
+                .prompt_source
+                .as_ref()
+                .and_then(serde_json::Value::as_str),
+            Some("user" | "sdk")
+        )
+        && log_entry
+            .message
+            .as_ref()
+            .zip(log_entry.text_authors.as_ref())
+            .is_some_and(|(message, authors)| {
+                claude_app_browser_instruction(&message.content, authors)
+            });
     let data = claude_prompt_data(
         if is_interruption {
             Some(serde_json::json!({ "reason": "interrupted" }))
@@ -2375,7 +2392,8 @@ fn parse_line_simd(
         },
         log_entry.prompt_id.as_ref(),
         log_entry.prompt_source.as_ref(),
-        record_ref.is_some() && !log_entry.is_sidechain.unwrap_or(false),
+        certified_user,
+        browser_instruction,
     );
 
     Some(ClaudeMessage {
@@ -2434,14 +2452,83 @@ fn parse_line_simd(
     })
 }
 
+/// Certify only a standalone opening browser carrier covered by one full app span.
+fn claude_app_browser_instruction(
+    content: &serde_json::Value,
+    authors: &serde_json::Value,
+) -> bool {
+    const OPEN: &str = "<browser_instruction>";
+    const CLOSE: &str = "</browser_instruction>";
+    let Some(blocks) = content.as_array() else {
+        return false;
+    };
+    let Some(first) = blocks.first() else {
+        return false;
+    };
+    let Some(text) = first.get("text").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(body) = text
+        .strip_prefix(OPEN)
+        .and_then(|text| text.strip_suffix(CLOSE))
+    else {
+        return false;
+    };
+    if first.get("type").and_then(serde_json::Value::as_str) != Some("text")
+        || body.trim().is_empty()
+        || body.contains(OPEN)
+        || body.contains(CLOSE)
+        || !blocks[1..].iter().any(|block| {
+            block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                && block
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    {
+        return false;
+    }
+    let Some(spans) = authors.as_array() else {
+        return false;
+    };
+    let mut certified = false;
+    for span in spans {
+        match span.get("block").and_then(serde_json::Value::as_u64) {
+            Some(0)
+                if !certified
+                    && span.get("author").and_then(serde_json::Value::as_str) == Some("app")
+                    && span.get("from").and_then(serde_json::Value::as_u64) == Some(0)
+                    && span.get("to").and_then(serde_json::Value::as_u64)
+                        == Some(text.len() as u64) =>
+            {
+                certified = true;
+            }
+            Some(block) if block > 0 && block < blocks.len() as u64 => {}
+            _ => return false,
+        }
+    }
+    certified
+}
+
 fn claude_prompt_data(
     mut data: Option<serde_json::Value>,
     prompt_id: Option<&serde_json::Value>,
     prompt_source: Option<&serde_json::Value>,
     certified_user: bool,
+    browser_instruction: bool,
 ) -> Option<serde_json::Value> {
     if let Some(object) = data.as_mut().and_then(serde_json::Value::as_object_mut) {
         object.remove("providerPromptId");
+        object.remove("claudeBrowserInstruction");
+    }
+    if browser_instruction {
+        let value = data.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "claudeBrowserInstruction".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
     }
     let native_id = prompt_id
         .and_then(serde_json::Value::as_str)
@@ -5042,6 +5129,73 @@ mod tests {
         let compact_message =
             parse_line_simd(2, &mut compact_bytes, false).expect("compact summary should parse");
         assert_eq!(compact_message.record_ref, None);
+    }
+
+    #[test]
+    fn claude_browser_context_requires_complete_native_app_authorship() {
+        let browser = "<browser_instruction>Updated browser guidance — v2.</browser_instruction>";
+        let proof = serde_json::json!({"author":"app", "block":0, "from":0, "to":browser.len()});
+        let mut native = serde_json::json!({
+            "type":"user", "uuid":"native-message", "sessionId":"session",
+            "promptSource":"sdk",
+            "message":{"role":"user", "content":[
+                {"type":"text", "text":browser}, {"type":"text", "text":"Keep my prompt."}
+            ]},
+            "data":{"existing":"retained", "claudeBrowserInstruction":true}
+        });
+        for (evidence, expected) in [
+            (serde_json::json!([proof.clone()]), true),
+            (
+                serde_json::json!([proof.clone(), {"author":"human", "block":1, "from":0, "to":15}]),
+                true,
+            ),
+            (serde_json::Value::Null, false),
+            (serde_json::json!([proof.clone(), proof.clone()]), false),
+            (
+                serde_json::json!([proof.clone(), {"author":"human", "block":0, "from":0, "to":1}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"author":"app", "block":0, "from":0, "to":browser.chars().count()}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"author":"app", "block":0, "from":1, "to":browser.len()}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"author":"app", "block":1, "from":0, "to":browser.len()}]),
+                false,
+            ),
+            (
+                serde_json::json!([{"author":"human", "block":0, "from":0, "to":browser.len()}]),
+                false,
+            ),
+        ] {
+            native["textAuthors"] = evidence;
+            let mut bytes = native.to_string().into_bytes();
+            let message = parse_line_simd(0, &mut bytes, false).expect("native user record");
+            assert_eq!(message.content.as_ref(), native.pointer("/message/content"));
+            let data = message.data.unwrap();
+            assert_eq!(data["existing"], "retained");
+            assert_eq!(
+                data["claudeBrowserInstruction"].as_bool(),
+                expected.then_some(true)
+            );
+        }
+        for (text, prompt) in [
+            (browser.to_string(), ""),
+            (format!("{browser} Tail text."), "Keep this."),
+            (
+                format!("<browser_instruction>{browser}</browser_instruction>"),
+                "Keep this.",
+            ),
+        ] {
+            let content =
+                serde_json::json!([{"type":"text","text":text},{"type":"text","text":prompt}]);
+            let authors = serde_json::json!([{"author":"app","block":0,"from":0,"to":text.len()}]);
+            assert!(!claude_app_browser_instruction(&content, &authors));
+        }
     }
 
     #[test]

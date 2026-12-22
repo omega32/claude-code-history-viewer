@@ -4110,6 +4110,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: Some("test-uuid".to_string()),
             parent_uuid: Some("parent-uuid".to_string()),
             session_id: Some("session-123".to_string()),
@@ -4171,6 +4172,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: Some("assistant-uuid".to_string()),
             parent_uuid: None,
             session_id: Some("session-123".to_string()),
@@ -4243,6 +4245,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: None,
             parent_uuid: None,
             session_id: None,
@@ -4292,6 +4295,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: Some("uuid".to_string()),
             parent_uuid: None,
             session_id: None,
@@ -4348,6 +4352,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: None,
             parent_uuid: None,
             session_id: None,
@@ -6058,6 +6063,7 @@ mod tests {
         let raw = RawLogEntry {
             prompt_id: None,
             prompt_source: None,
+            text_authors: None,
             uuid: Some(uuid.to_string()),
             parent_uuid: None,
             session_id: Some(session_id.to_string()),

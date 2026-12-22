@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-const SNAPSHOT_CURSOR_VERSION: u32 = 3;
+const SNAPSHOT_CURSOR_VERSION: u32 = 4;
 
 /// Detect Claude Code installation
 pub fn detect() -> Option<ProviderInfo> {
