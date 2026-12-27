@@ -74,13 +74,13 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Property: extract_project_name should never panic for any input
+    /// Property: `extract_project_name` should never panic for any input
     #[test]
     fn prop_extract_project_name_never_panics(input in ".*") {
         let _ = crate::utils::extract_project_name(&input);
     }
 
-    /// Property: extract_project_name with Claude path format returns last segment
+    /// Property: `extract_project_name` with Claude path format returns last segment
     #[test]
     fn prop_extract_project_name_claude_path(
         (user, dir, project) in (
@@ -95,7 +95,7 @@ proptest! {
         prop_assert!(!result.is_empty());
     }
 
-    /// Property: estimate_message_count is monotonically increasing with size
+    /// Property: `estimate_message_count_from_size` is monotonically increasing with size
     #[test]
     fn prop_estimate_message_count_monotonic(
         size1 in strategies::file_size(),
@@ -111,7 +111,7 @@ proptest! {
         }
     }
 
-    /// Property: estimate_message_count returns at least 1 (minimum message count)
+    /// Property: `estimate_message_count_from_size` returns at least 1 (minimum message count)
     #[test]
     fn prop_estimate_message_count_min_one_for_empty(_dummy in 0u8..1) {
         let count = crate::utils::estimate_message_count_from_size(0);

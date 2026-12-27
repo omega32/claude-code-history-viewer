@@ -75,7 +75,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
     let waker = Waker::from(Arc::new(NoopWake));
     let mut cx = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         match future.as_mut().poll(&mut cx) {
             Poll::Ready(output) => return output,
@@ -2652,7 +2652,7 @@ mod tests {
         let revision = value["prompt_semantics_revision"]
             .as_str()
             .expect("explicit string epoch");
-        assert_eq!(revision, "2");
+        assert_eq!(revision, "4");
         assert!((1..=9).contains(&revision.len()));
         assert!(revision.as_bytes()[0].is_ascii_digit() && revision.as_bytes()[0] != b'0');
         assert!(revision.bytes().all(|byte| byte.is_ascii_digit()));

@@ -73,7 +73,7 @@ const HOOK_PROMPT_SUBTYPE: &str = "hook_prompt";
 const STEER_SUBTYPE: &str = "steer";
 const ASYNC_DELIVERY_SUBTYPE: &str = "async_delivery";
 pub(super) const FINAL_AGENT_MESSAGE_SHA256: &str = "finalAgentMessageSha256";
-const SNAPSHOT_CURSOR_VERSION: u32 = 29;
+const SNAPSHOT_CURSOR_VERSION: u32 = 30;
 const MAX_SNAPSHOT_CURSOR_BYTES: usize = 64 * 1024;
 const MAX_DETACHED_ACTIVE_LANES: usize = 64;
 const MAX_QUESTION_REPLY_PROOFS: usize = 64;
@@ -947,7 +947,12 @@ fn merge_codex_question_reply(
     source_line: usize,
     certified_reply: Option<&CodexQuestionReplyProof>,
 ) {
-    if certified_reply.is_some_and(|proof| proof.projection_digest.is_none()) {
+    if certified_reply.is_some_and(|proof| proof.projection_digest.is_none())
+        || message
+            .data
+            .as_ref()
+            .is_some_and(|data| data.get("promptArtifacts").is_some())
+    {
         return;
     }
     let projection =
@@ -1261,6 +1266,20 @@ fn project_canonical_user_event(
             canonical.content,
             None,
         );
+        // Standalone canonical events lack the model-input record that normally
+        // carries the artifacts. Keep the raw text intact until pairing is over.
+        if let Some(carrier) = codex_prompt_artifact_carrier(message.content.as_ref()) {
+            let blocks = message.content.as_mut()?.as_array_mut()?;
+            if carrier.request_body.is_empty() {
+                blocks.remove(carrier.input_text_index);
+                if blocks.is_empty() {
+                    message.content = None;
+                }
+            } else {
+                blocks[carrier.input_text_index]["text"] = Value::String(carrier.request_body);
+            }
+            message.data = Some(carrier.data);
+        }
         message.subtype = Some(subtype.to_string());
         message.record_ref =
             native_record_id.map(|id| RecordRef::session("codex-response-item", id));
@@ -6896,7 +6915,7 @@ fn absolute_prompt_path_basename(raw_path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// One entry from Codex's generated `# Files mentioned by the user` wrapper.
+/// One entry from a Codex prompt-file wrapper.
 /// Requiring an absolute path keeps ordinary user-authored Markdown from
 /// becoming attachment metadata; ordinary files add a basename/heading check
 /// after pasted-note entries have been classified.
@@ -6914,32 +6933,34 @@ fn prompt_wrapper_entry(line: &str) -> Option<(&str, &str)> {
 /// carrier. This classification remains intentionally narrower than an
 /// ordinary attached file: both the owned attachment directory and generated
 /// filename must be present.
-fn pasted_prompt_note(raw_path: &str) -> Option<Value> {
+fn pasted_prompt_note(label: &str, raw_path: &str, quoted_preview: bool) -> Option<Value> {
     let normalized = raw_path.replace('\\', "/");
-    let parts: Vec<&str> = normalized
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.len() < 3 || !parts[parts.len() - 3].eq_ignore_ascii_case("attachments") {
+    let mut parts = normalized.rsplit('/');
+    let name = parts.next()?;
+    if !is_uuid_text(parts.next()?) || !parts.next()?.eq_ignore_ascii_case("attachments") {
         return None;
     }
-    let attachment_id = parts[parts.len() - 2];
-    let name = parts[parts.len() - 1];
-    let uuid_like = attachment_id.len() == 36
-        && attachment_id.bytes().enumerate().all(|(i, b)| {
-            matches!(i, 8 | 13 | 18 | 23) && b == b'-'
-                || !matches!(i, 8 | 13 | 18 | 23) && b.is_ascii_hexdigit()
-        });
-    if !uuid_like
-        || !name.to_ascii_lowercase().starts_with("pasted-text")
-        || !name.to_ascii_lowercase().ends_with(".txt")
-    {
-        return None;
-    }
-    Some(serde_json::json!({
+    let mut note = serde_json::json!({
         "kind": "note",
-        "name": name
-    }))
+        "name": name,
+        "sourcePathSha256": format!("{:x}", Sha256::digest(normalized.as_bytes()))
+    });
+    if quoted_preview {
+        // The quoted heading contains the beginning of the pasted bytes, not a safe label.
+        let preview = label.strip_prefix('"')?.strip_suffix('"')?;
+        if preview.trim().is_empty() || name != "Pasted text.txt" {
+            return None;
+        }
+    } else {
+        let (stem, extension) = name.rsplit_once('.')?;
+        if !stem.to_ascii_lowercase().starts_with("pasted-text")
+            || !extension.eq_ignore_ascii_case("txt")
+        {
+            return None;
+        }
+        note["label"] = Value::String(label.to_string());
+    }
+    Some(note)
 }
 
 /// Provider-neutral metadata for Codex's generated prompt-file carrier. Codex
@@ -6956,18 +6977,23 @@ struct CodexPromptArtifactCarrier {
 fn codex_prompt_artifact_carrier(content: Option<&Value>) -> Option<CodexPromptArtifactCarrier> {
     let content = content?.as_array()?;
     let (input_text_index, text) = content.iter().enumerate().find_map(|(index, item)| {
-        (item.get("type").and_then(Value::as_str) == Some("input_text"))
-            .then(|| item.get("text")?.as_str().map(|text| (index, text)))
-            .flatten()
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("input_text" | "text")
+        )
+        .then(|| item.get("text")?.as_str().map(|text| (index, text)))
+        .flatten()
     })?;
 
     let trimmed = text.trim_start();
     let leading_bytes = text.len() - trimmed.len();
     let mut lines = trimmed.split_inclusive('\n');
     let first = lines.next()?;
-    if first.trim_end() != "# Files mentioned by the user:" {
-        return None;
-    }
+    let (quoted_preview, request_heading) = match first.trim_end() {
+        "# Files mentioned by the user:" => (false, "## My request for Codex:"),
+        "# Files pasted by the user:" => (true, "## My request:"),
+        _ => return None,
+    };
 
     let mut entries = Vec::new();
     let mut saw_instruction = false;
@@ -6981,15 +7007,22 @@ fn codex_prompt_artifact_carrier(content: Option<&Value>) -> Option<CodexPromptA
             continue;
         }
         if line == "The attached pasted text file(s) contain the user's request. Read and act on that content." {
+            if quoted_preview || saw_instruction || entries.is_empty() {
+                return None;
+            }
             saw_instruction = true;
             cursor = next_cursor;
             continue;
         }
-        if line == "## My request for Codex:" {
+        if line == request_heading {
+            let body = &text[next_cursor..];
             request_body = Some(
-                text[next_cursor..]
-                    .trim_start_matches(['\r', '\n'])
-                    .to_string(),
+                if quoted_preview {
+                    body
+                } else {
+                    body.trim_start_matches(['\r', '\n'])
+                }
+                .to_string(),
             );
             break;
         }
@@ -7004,16 +7037,10 @@ fn codex_prompt_artifact_carrier(content: Option<&Value>) -> Option<CodexPromptA
     }
     let request_body = request_body?;
 
-    let artifacts = if saw_instruction {
+    let artifacts = if quoted_preview || saw_instruction {
         entries
             .into_iter()
-            .map(|(label, raw_path)| {
-                let mut artifact = pasted_prompt_note(raw_path)?;
-                artifact
-                    .as_object_mut()?
-                    .insert("label".to_string(), Value::String(label.to_string()));
-                Some(artifact)
-            })
+            .map(|(label, raw_path)| pasted_prompt_note(label, raw_path, quoted_preview))
             .collect::<Option<Vec<_>>>()?
     } else {
         entries
@@ -12757,8 +12784,94 @@ mod tests {
         );
     }
 
+    const PASTE_PATH: &str = "C:\\Users\\person\\.codex/attachments/d5aa3020-8ebb-49f9-b5fd-c1cfa3374e3a/Pasted text.txt";
+
+    #[test]
+    fn pasted_prompt_note_normalizes_matched_and_standalone_user_events_once() {
+        let body = "  There was some issue it seems.\r\n\r\nKeep this line.  \r\n";
+        let text = format!("\n# Files pasted by the user:\n\n## \"npm notice: private preview…\": {PASTE_PATH}\n\n## My request:\n{body}");
+        let event = json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{
+            "type":"UserMessage","id":"user-1","client_id":"client-1","content":[{"type":"text","text":text}]
+        }}});
+        let mut raw = user_message_line("2026-12-27T10:00:00Z", &text);
+        raw["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id":"turn-1"});
+        for events in [vec![raw, event.clone()], vec![event]] {
+            let dir = TempDir::new().unwrap();
+            let path = write_rollout_lines(dir.path(), "rollout.jsonl", &events);
+            let messages = parse_rollout_file(&path).unwrap();
+            assert_eq!(messages.len(), 1);
+            let message = &messages[0];
+            assert_eq!(message.subtype.as_deref(), Some(AUTHORED_USER_SUBTYPE));
+            assert_eq!(message.uuid, "user-1");
+            assert_eq!(message.content, Some(json!([{"type":"text","text":body}])));
+            assert_eq!(
+                message.data,
+                Some(json!({
+                    "providerTurnId":"turn-1","clientMessageId":"client-1",
+                    "promptArtifacts":[{"kind":"note","name":"Pasted text.txt",
+                        "sourcePathSha256":format!("{:x}", Sha256::digest(PASTE_PATH.replace('\\', "/")))}]
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn pasted_prompt_note_keeps_order_images_and_empty_prompts() {
+        let second =
+            "/home/person/.codex/attachments/b4d80bf2-7006-4d93-bafe-fa818084cd0e/Pasted text.txt";
+        let text = format!("# Files pasted by the user:\r\n\r\n## \"A\": {PASTE_PATH}\r\n\r\n## \"B\": {second}\r\n\r\n## My request:\r\n");
+        let item = json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":text},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+        ]});
+        let message = convert_codex_item(&item, "session", None, "now", &mut 0).unwrap();
+        let data = message.data.unwrap();
+        let notes = data["promptArtifacts"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_ne!(notes[0]["sourcePathSha256"], notes[1]["sourcePathSha256"]);
+        assert_eq!(
+            notes[1]["sourcePathSha256"],
+            format!("{:x}", Sha256::digest(second))
+        );
+        assert_eq!(
+            message.content,
+            Some(
+                json!([{"type":"image","source":{"type":"url","url":"data:image/png;base64,AAAA"}}])
+            )
+        );
+    }
+
+    #[test]
+    fn pasted_prompt_note_preserves_unverified_wrappers_verbatim() {
+        let text = format!(
+            "# Files pasted by the user:\n\n## \"A\": {PASTE_PATH}\n\n## My request:\nBody"
+        );
+        for invalid in [
+            format!("authored heading\n{text}"),
+            text.replace("\"A\"", "A"),
+            text.replace("Pasted text.txt", "other.txt"),
+            text.replace("d5aa3020-", "bad-"),
+            text.replace("/attachments/", "/elsewhere/"),
+            text.replace("C:\\Users\\", "Users\\"),
+            text.replace("## My request:", "## My request for Codex:"),
+            text.replace(
+                "## My request:",
+                "## \"B\": /tmp/non-note.txt\n## My request:",
+            ),
+            text.replace("## My request:", ""),
+        ] {
+            let item = json!({"type":"message","role":"user","content":[{"type":"input_text","text":invalid}]});
+            let message = convert_codex_item(&item, "session", None, "now", &mut 0).unwrap();
+            assert_eq!(
+                message.content,
+                Some(json!([{"type":"text","text":invalid}]))
+            );
+            assert!(message.data.is_none());
+        }
+    }
+
     #[test]
     fn pasted_prompt_note_emits_safe_artifact_metadata() {
+        let digest = format!("{:x}", Sha256::digest("C:/Users/person/.codex/attachments/d5aa3020-8ebb-49f9-b5fd-c1cfa3374e3a/pasted-text.txt"));
         let content = json!([{
             "type": "input_text",
             "text": "\n# Files mentioned by the user:\n\n## Build output: C:\\Users\\person\\.codex/attachments/d5aa3020-8ebb-49f9-b5fd-c1cfa3374e3a/pasted-text.txt\n\nThe attached pasted text file(s) contain the user's request. Read and act on that content.\n\n## My request for Codex:\n\n"
@@ -12772,6 +12885,7 @@ mod tests {
                 "promptArtifacts": [{
                     "kind": "note",
                     "name": "pasted-text.txt",
+                    "sourcePathSha256": digest,
                     "label": "Build output"
                 }]
             })
@@ -12801,6 +12915,7 @@ mod tests {
                 "promptArtifacts": [{
                     "kind": "note",
                     "name": "pasted-text.txt",
+                    "sourcePathSha256": digest,
                     "label": "Build output"
                 }],
                 "providerTurnId": "turn-with-pasted-note",
